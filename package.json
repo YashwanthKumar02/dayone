@@ -1,0 +1,36 @@
+{
+  "name": "day-one",
+  "displayName": "Day One: understand any codebase",
+  "description": "Follow any project from its entry point through real use cases, and click a line to see when it runs and what it does.",
+  "version": "0.1.0",
+  "publisher": "yashwanthkumar02",
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Education", "AI", "Other"],
+  "keywords": ["onboarding", "explain code", "code walkthrough", "call flow", "claude"],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false, "description": "Day One sends project code to Claude." },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "dayone", "title": "Day One", "icon": "media/icon.svg" }]
+    },
+    "views": {
+      "dayone": [
+        { "id": "dayone.guide", "name": "Project", "type": "webview", "initialSize": 3 },
+        { "id": "dayone.line", "name": "This line", "type": "webview", "initialSize": 2 }
+      ]
+    },
+    "commands": [
+      { "command": "dayone.explain", "title": "Explain This Line or Selection", "category": "Day One" },
+      { "command": "dayone.build", "title": "Write the Project Guide", "category": "Day One" }
+    ],
+    "menus": {
+      "editor/context": [{ "command": "dayone.explain", "group": "navigation@9", "when": "resourceScheme == file" }]
+    }
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
