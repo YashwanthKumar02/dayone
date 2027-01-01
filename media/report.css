@@ -1,0 +1,25 @@
+/* Used in the editor and in the PDF: outside VS Code the variables are missing and the light fallbacks apply. */
+* { box-sizing: border-box }
+body.report { margin: 0 auto; padding: 20px 28px 60px; max-width: 860px; font: 14px/1.55 var(--vscode-font-family, "Segoe UI", system-ui, sans-serif); color: var(--vscode-foreground, #1c2430); overflow-wrap: anywhere }
+h1, h2, p, dl, ul, figure { margin: 0 }
+h1 { font-size: 1.9em; line-height: 1.25; text-wrap: balance } h2 { font-size: 1.2em; line-height: 1.35; text-wrap: balance }
+article > * + *, section > * + * { margin-top: 10px }
+article + article { break-before: page }
+.lead { font-size: 1.15em }
+section { padding-top: 18px; margin-top: 18px !important; border-top: 1px solid var(--vscode-widget-border, #d5dae0); break-inside: avoid }
+.part { margin-top: 40px !important; break-after: avoid }
+.soft { color: var(--vscode-descriptionForeground, #5b6675) } .bad { color: var(--vscode-errorForeground, #b3261e) }
+code, .file { font: .92em var(--vscode-editor-font-family, Consolas, monospace) }
+code { background: var(--vscode-textCodeBlock-background, #eef1f4); color: inherit; padding: 1px 3px; border-radius: 3px }
+figure { margin-top: 20px; background: #fff; border: 1px solid var(--vscode-widget-border, #d5dae0); border-radius: 4px; padding: 8px; break-inside: avoid }
+figure svg { display: block; margin: auto; max-width: 100%; max-height: 880px; height: auto }
+.basis { font-size: .88em; font-weight: 600; padding: 1px 7px; border-radius: 3px; border: 1px solid }
+.basis.documented { background: #1f6f43; border-color: #1f6f43; color: #fff } .basis.inferred { border-style: dashed } .basis.none { background: #b3261e; border-color: #b3261e; color: #fff }
+dt { font-weight: 600; margin-top: 8px } dd { margin: 0 }
+.sources { list-style: none; padding: 0; font-size: .92em } .sources li { margin-top: 3px } q { font: .92em var(--vscode-editor-font-family, Consolas, monospace); opacity: .85 }
+.said { border: 1px solid var(--vscode-widget-border, #d5dae0); border-radius: 4px; padding: 7px 10px }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left }
+.ref { color: var(--vscode-textLink-foreground, #0b5cad) } .ref:hover { text-decoration: underline }
+.acts { display: flex; gap: 16px } .bar { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 22px }
+:focus-visible { outline: 1px solid var(--vscode-focusBorder, #0b5cad); outline-offset: 2px }
+@media print { body.report { padding: 0; max-width: none; font-size: 11.5px } * { print-color-adjust: exact } }

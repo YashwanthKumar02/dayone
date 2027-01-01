@@ -1,0 +1,13 @@
+# Warns when a pull request puts the Day One guide in .dayone out of date. It uses no AI.
+name: Day One guide
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  guide:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: YashwanthKumar02/dayone@v0.2.0

@@ -1,0 +1,1748 @@
+{
+ "made": 1798777970852,
+ "guide": {
+  "summary": "DropLine is a serverless shop for one limited release: 500 pairs of one sneaker, on sale from a fixed time, to many more shoppers than there are pairs. Shoppers take a numbered ticket, wait while a scheduled \"admitter\" lets in one batch every 10 seconds, hold a pair for 5 minutes, then pay (payments are mocked). The backend is Node 22 + TypeScript AWS Lambda functions behind API Gateway, with one DynamoDB table, an SQS queue for receipts and a DynamoDB Stream consumer. Its four guarantees (no overselling, a fair line, safe retries, expired holds come back on sale) are enforced by DynamoDB conditional writes and transactions, not by timing in the application. A React + Vite web app drives the flow, and a small local Node server runs the real handlers against DynamoDB Local in Docker.",
+  "users": "Shoppers use the React web app to join the line, reserve a pair and pay, and they are never sold a pair that doesn't exist or charged twice. The developer or operator who deploys the stack uses the Makefile, the k6 load test and the verify script to check that the guarantees hold under real AWS contention.",
+  "use_cases": [
+   {
+    "title": "Join the line and get let in",
+    "story": "Sam opens http://localhost:5173 at 11:59 for drop `demo` (500 pairs at $160.00, opening at 12:00). The browser gets an anonymous session, shows a countdown, and Sam clicks \"Join the line\" and gets ticket 3. Locally `BATCH_SIZE` is 2, so the first live tick admits tickets 1-2 and the next tick, 10 s later, admits 3-4, at which point Sam's screen says \"It's your turn\".",
+    "steps": [
+     {
+      "title": "App loads the drop",
+      "explain": "On mount, `App` calls `GET /drops/demo` and repeats every 5 s so the page notices SCHEDULED -> LIVE and the remaining count. In dev, Vite proxies `/api/*` to the local server on :3001.",
+      "path": "web/src/App.tsx",
+      "anchor": "call<Drop>(`/drops/${DROP_ID}`).then((d) => !stopped && setDrop(d), (err) => !stopped && setError(message(err)));",
+      "line": 63
+     },
+     {
+      "title": "First request creates a session",
+      "explain": "`call` finds no token in localStorage, so it runs `newSession()` (`POST /session`). The promise is shared so that several requests starting together create only one user. The token goes in localStorage, so a refresh keeps the same place in line.",
+      "path": "web/src/api.ts",
+      "anchor": "const token = localStorage.getItem(TOKEN_KEY) ?? (await newSession());",
+      "line": 44
+     },
+     {
+      "title": "Server signs an anonymous user id",
+      "explain": "The session handler makes a random UUID and signs `userId.exp` with HMAC-SHA256. The token is `<userId>.<exp>.<sig>`, valid for 24 h. It is not a JWT library, just one signed claim.",
+      "path": "api/src/token.ts",
+      "anchor": "export function signToken(userId: string, secret: string, now: number): string {",
+      "line": 9
+     },
+     {
+      "title": "Every other route checks the token",
+      "explain": "`requireUser` removes the `Bearer ` prefix and checks the HMAC with `timingSafeEqual` and the expiry. A bad token becomes `AppError(401)`, which `route` turns into JSON. `getDrop` then does an eventually consistent GetItem on `DROP#demo`/`META`.",
+      "path": "api/src/http.ts",
+      "anchor": "export async function requireUser(event: APIGatewayProxyEventV2): Promise<string> {",
+      "line": 28
+     },
+     {
+      "title": "Joining takes a number atomically",
+      "explain": "`joinQueue` first does a strong read for an existing ticket, so a refresh returns the same ticket. Otherwise it runs `ADD nextTicket 1` on META, which is atomic on the server, then puts `TICKET#<userId>` only if it doesn't exist yet. Sam gets `{ticketNo: 3}`.",
+      "path": "api/src/queue.ts",
+      "anchor": "UpdateExpression: 'ADD nextTicket :one',",
+      "line": 26
+     },
+     {
+      "title": "The browser polls its position",
+      "explain": "While in the `queued` step, the app calls `GET /drops/demo/queue/me` every 2 s, backing off up to 30 s on HTTP 429. `myPosition` reads the ticket strongly and META eventually, then `queuePosition` returns `ticketNo - admittedUpTo`.",
+      "path": "api/src/queue.ts",
+      "anchor": "export function queuePosition(ticketNo: number, admittedUpTo: number) {",
+      "line": 8
+     },
+     {
+      "title": "The admitter moves the line",
+      "explain": "Every 10 s, `tick` sets status LIVE once `startsAt` has passed, then adds the batch size to `admittedUpTo`. The condition `lastAdmitTick < window` means two overlapping ticks in the same 10 s window can't admit twice.",
+      "path": "api/src/admitter.ts",
+      "anchor": "ConditionExpression: '#status = :live AND (attribute_not_exists(lastAdmitTick) OR lastAdmitTick < :window)',",
+      "line": 48
+     },
+     {
+      "title": "The UI flips to \"your turn\"",
+      "explain": "Once `admittedUpTo` reaches 3, the poll returns `admitted: true`. The app announces it for screen readers and moves to the `admitted` step, which shows the Reserve button.",
+      "path": "web/src/App.tsx",
+      "anchor": "if (pos.admitted) {",
+      "line": 96
+     }
+    ]
+   },
+   {
+    "title": "Reserve a pair while 1,000 people race for 500",
+    "story": "At 12:00:20 Sam (ticket 3, admitted) clicks \"Reserve one\" and gets a hold that expires at 12:05:20. In a real drop 1,000 admitted shoppers might press Reserve at the same moment for 500 pairs. `api/test/integration/reserve.test.ts` proves that exactly 500 get OK, 500 get SOLD_OUT, and `remaining` ends at 0.",
+    "steps": [
+     {
+      "title": "Browser posts the reserve",
+      "explain": "`App.reserve` sends `POST /drops/demo/reserve` with no body. The user is identified only by the token.",
+      "path": "web/src/App.tsx",
+      "anchor": "const res = await call<{ expiresAt: number }>(`/drops/${DROP_ID}/reserve`, { method: 'POST' });",
+      "line": 148
+     },
+     {
+      "title": "Strong read of the ticket",
+      "explain": "The ticket is read with `ConsistentRead: true`, so a ticket written a moment ago is visible. With no ticket the answer is 403 NOT_ADMITTED. The hold ends at `now + HOLD_SECONDS` (300).",
+      "path": "api/src/reserve.ts",
+      "anchor": "new GetCommand({ TableName: TABLE, Key: ticketKey(dropId, userId), ConsistentRead: true }),",
+      "line": 17
+     },
+     {
+      "title": "One transaction: decrement and hold",
+      "explain": "`TransactWriteItems` updates META with `remaining = remaining - 1` only if remaining > 0, status is LIVE and `admittedUpTo >= ticketNo`. In the same transaction it puts `RES#<userId>` (HELD, expiresAt) only if none exists. Both happen or neither does, so stock can't be lost or oversold.",
+      "path": "api/src/reserve.ts",
+      "anchor": "ConditionExpression: 'remaining > :zero AND #status = :live AND admittedUpTo >= :ticketNo',",
+      "line": 35
+     },
+     {
+      "title": "Map the failure reason",
+      "explain": "When a transaction is cancelled, DynamoDB returns one reason per item, in the order they were sent, plus the old item (`ReturnValuesOnConditionCheckFailure: ALL_OLD`). `reserveError` checks index 1 (RES) first for ALREADY_RESERVED, then uses the META item for DROP_NOT_FOUND, DROP_NOT_LIVE, NOT_ADMITTED or SOLD_OUT.",
+      "path": "api/src/reserve.ts",
+      "anchor": "export function reserveError(reasons: CancellationReason[], ticketNo: number): AppError | null {",
+      "line": 76
+     },
+     {
+      "title": "Retry only real conflicts",
+      "explain": "If no condition failed, the cause was `TransactionConflict` (another transaction touched META at the same instant). The loop waits a random, growing delay and tries again, up to 5 attempts, then returns 503 TRY_AGAIN. DynamoDB Local never raises conflicts, so `test/unit/reserve-retry.test.ts` fakes one.",
+      "path": "api/src/reserve.ts",
+      "anchor": "if (attempt === MAX_ATTEMPTS) throw new AppError(503, 'TRY_AGAIN', 'Busy, please retry');",
+      "line": 69
+     },
+     {
+      "title": "Winner gets a hold",
+      "explain": "The handler returns 201 `{dropId, status: 'HELD', expiresAt}`. The app saves `holdExpiresAt` in localStorage so a refresh resumes the timer, and shows the `held` step.",
+      "path": "web/src/App.tsx",
+      "anchor": "memory.set('holdExpiresAt', String(res.expiresAt));",
+      "line": 149
+     },
+     {
+      "title": "Losers see Sold out",
+      "explain": "A SOLD_OUT error becomes the `soldOut` step, with a \"Check again\" button, because expired holds can come back on sale.",
+      "path": "web/src/App.tsx",
+      "anchor": "if (code === 'SOLD_OUT') return setStep({ name: 'soldOut' });",
+      "line": 153
+     }
+    ]
+   },
+   {
+    "title": "Pay, with safe retries and a receipt",
+    "story": "Sam clicks \"Pay $160.00\". The browser makes one idempotency key (a UUID) for this click and sends the body `{\"paymentToken\":\"tok_mock\"}`. If the response is lost (network error) or the server returns a 5xx or 429, the browser resends the same key and body up to 4 times. The server creates exactly one order, returns the same 201 bytes every time, and a fulfilment worker logs \"receipt sent\".",
+    "steps": [
+     {
+      "title": "One key per click",
+      "explain": "`pay` ignores a second click through a ref, because a double click lands before React re-renders the disabled button. `checkout()` in the web client makes one key and reuses it on every retry. The body must be byte-for-byte the same each time.",
+      "path": "web/src/api.ts",
+      "anchor": "const key = crypto.randomUUID();",
+      "line": 78
+     },
+     {
+      "title": "Handler passes the raw header and body",
+      "explain": "API Gateway HTTP API lower-cases header names, so the handler reads `idempotency-key`. It returns the saved status and body as they are, not re-serialised.",
+      "path": "api/src/handlers/checkout.ts",
+      "anchor": "key: event.headers?.['idempotency-key'], // HTTP API lower-cases header names",
+      "line": 9
+     },
+     {
+      "title": "Validate, then hash the request",
+      "explain": "The key must be 8-100 characters of `[A-Za-z0-9_-]`, and the body must be JSON with a `paymentToken` string, or the answer is 400. `requestHash` is SHA-256 over userId, dropId and the raw body. Putting userId in the hash means a stolen key gets 422, not someone else's order.",
+      "path": "api/src/checkout.ts",
+      "anchor": "if (!key || !KEY_FORMAT.test(key)) {",
+      "line": 66
+     },
+     {
+      "title": "Replay check",
+      "explain": "Each attempt starts with a strong read of `IDEM#<key>`. If the record exists and the hash matches, the saved response is returned as it is. If the hash differs, the answer is 422 IDEMPOTENCY_KEY_REUSED.",
+      "path": "api/src/checkout.ts",
+      "anchor": "async function savedResponse(key: string, hash: string): Promise<Saved | null> {",
+      "line": 48
+     },
+     {
+      "title": "Pre-check, price, charge",
+      "explain": "Before charging, it reads the RES item strongly and calls `holdError`, so a missing, bought or expired hold never reaches the payment provider. The price is read eventually (it never changes). `charge` is passed the idempotency key, so a real provider would remove duplicate charges.",
+      "path": "api/src/checkout.ts",
+      "anchor": "const { paymentId } = await payments.charge({ amountCents: priceCents, paymentToken, idempotencyKey: key });",
+      "line": 107
+     },
+     {
+      "title": "Commit order and idempotency record together",
+      "explain": "One transaction does three things: it changes RES from HELD to CONFIRMED if `expiresAt > now`, puts the ORDER item (`USER#id`/`ORDER#<iso>#<orderId>`, with GSI1 keys for orders-by-drop), and puts `IDEM#key` only if it doesn't exist. The saved response is the exact JSON string, because DynamoDB maps don't keep key order.",
+      "path": "api/src/checkout.ts",
+      "anchor": "ConditionExpression: 'attribute_not_exists(PK)',",
+      "line": 144
+     },
+     {
+      "title": "Concurrent retries converge",
+      "explain": "If 20 requests with the same key race, one commits and the others fail on the IDEM condition. `checkoutError` returns null for that case, so the loop goes round again and `replay()` returns the winner's saved bytes.",
+      "path": "api/src/checkout.ts",
+      "anchor": "if (idem?.Code === 'ConditionalCheckFailed') return null;",
+      "line": 39
+     },
+     {
+      "title": "Enqueue fulfilment",
+      "explain": "After the commit it sends `{orderId, userId, dropId}` to SQS. This is a second write (a \"dual write\", marked as a shortcut): if it fails, the order still stands and only the receipt is lost (it is logged). Locally, `sqs.send` is replaced so it calls `fulfil` directly.",
+      "path": "api/src/checkout.ts",
+      "anchor": "await sqs.send(new SendMessageCommand({",
+      "line": 164
+     },
+     {
+      "title": "Fulfil sends the receipt once",
+      "explain": "SQS delivers at least once, so `fulfil` checks for a `RECEIPT#<orderId>` marker first, logs \"receipt sent\", then writes the marker. If it crashes between the log and the write, the customer gets a duplicate receipt rather than none.",
+      "path": "api/src/handlers/fulfil.ts",
+      "anchor": "export async function fulfil(body: string): Promise<'sent' | 'skipped'> {",
+      "line": 9
+     },
+     {
+      "title": "UI shows the order",
+      "explain": "The app clears `holdExpiresAt` and shows the receipt: the short order number, item, price and time.",
+      "path": "web/src/App.tsx",
+      "anchor": "setStep({ name: 'done', order });",
+      "line": 169
+     }
+    ]
+   },
+   {
+    "title": "Failure: the hold runs out before payment",
+    "story": "Sam's hold expires at 12:05:20. Sam clicks Pay at 12:05:19, and the charge takes a few seconds, so the commit sees an expired hold: the server refunds and answers 410 HOLD_EXPIRED. (Had Sam clicked after 12:05:20, the pre-check would refuse before charging.) At 12:06:00 Sam clicks \"Reserve again\" while the old HELD item is still in the table. The server hands that unit back to stock and then creates a new hold.",
+    "steps": [
+     {
+      "title": "Browser timer ends the hold",
+      "explain": "`holdLeft` is computed from the browser clock every second. At 0 the app clears the saved hold and moves to `expired`. The server decides expiry for real; this timer is only a hint.",
+      "path": "web/src/App.tsx",
+      "anchor": "if (holdLeft !== null && holdLeft <= 0) {",
+      "line": 119
+     },
+     {
+      "title": "Pre-check refuses an expired hold",
+      "explain": "`holdError` treats `expiresAt <= now` as expired, even if the item still exists, because TTL deletion can lag ~48 h. This path never charges.",
+      "path": "api/src/checkout.ts",
+      "anchor": "if ((res.expiresAt as number) <= now) return new AppError(410, 'HOLD_EXPIRED', 'Your hold expired');",
+      "line": 31
+     },
+     {
+      "title": "Expired during the charge: refund",
+      "explain": "The commit's condition `expiresAt > :now` fails, so `checkoutError` maps it through `holdError` to HOLD_EXPIRED. Because money was taken, `payments.refund` is called before the error is thrown. On a 503 there is deliberately no refund, because the client will retry with the same key.",
+      "path": "api/src/checkout.ts",
+      "anchor": "await payments.refund(order.paymentId as string);",
+      "line": 154
+     },
+     {
+      "title": "Error becomes a JSON response",
+      "explain": "`route` catches `AppError` and returns `{error: {code, message}}` with its status (410). Any other exception is logged and becomes a generic 500 INTERNAL.",
+      "path": "api/src/http.ts",
+      "anchor": "if (err instanceof AppError) return json(err.status, { error: { code: err.code, message: err.message } });",
+      "line": 21
+     },
+     {
+      "title": "UI shows \"Your hold ran out\"",
+      "explain": "`call` throws an `ApiError`. A 410 is not retryable, so the web `checkout` rethrows at once, and `pay` maps HOLD_EXPIRED or NO_RESERVATION to the `expired` step with a \"Reserve again\" button.",
+      "path": "web/src/App.tsx",
+      "anchor": "if (code === 'HOLD_EXPIRED' || code === 'NO_RESERVATION') {",
+      "line": 172
+     },
+     {
+      "title": "Reserve again hits the stale hold",
+      "explain": "The new reserve transaction fails on the RES put because the old item still exists. The old item comes back with the cancellation reason; it is HELD and expired, so instead of ALREADY_RESERVED the code reclaims it.",
+      "path": "api/src/reserve.ts",
+      "anchor": "if (old?.status === 'HELD' && old.expiresAt <= now) {",
+      "line": 58
+     },
+     {
+      "title": "Reclaim that exact hold",
+      "explain": "`reclaim` deletes the RES only if it is HELD with exactly the expiresAt we saw and that is in the past, and adds 1 to `remaining` in the same transaction. Matching the exact expiresAt means a newer hold is never removed by mistake.",
+      "path": "api/src/expiry.ts",
+      "anchor": "ConditionExpression: '#status = :held AND expiresAt = :exp AND expiresAt <= :now',",
+      "line": 27
+     },
+     {
+      "title": "Retry creates the new hold",
+      "explain": "After a short jittered wait the loop retries. This time the RES put succeeds, so stock goes +1 (reclaim) then -1 (new hold). `expiry.test.ts` checks that remaining stays exact.",
+      "path": "api/src/reserve.ts",
+      "anchor": "await new Promise((r) => setTimeout(r, Math.random() * 20 * 2 ** attempt));",
+      "line": 70
+     }
+    ]
+   },
+   {
+    "title": "Abandoned holds go back on sale in the background",
+    "story": "Alex reserves at 12:01:00 and closes the tab. At about 12:06:00 the next admitter tick finds Alex's expired HELD item and reclaims it, so `remaining` goes from 0 to 1 and the Sold out screen's \"Check again\" can succeed. If DynamoDB TTL deletes a HELD item first, the table Stream invokes the restock Lambda, which adds the unit back exactly once even if the record is delivered twice.",
+    "steps": [
+     {
+      "title": "EventBridge fires the admitter",
+      "explain": "EventBridge schedules can fire at most once a minute, so each invocation runs up to 6 ticks, 10 s apart. It stops early when the drop isn't live and isn't about to start.",
+      "path": "api/src/handlers/admitter.ts",
+      "anchor": "for (let i = 0; i < ticks; i++) {",
+      "line": 12
+     },
+     {
+      "title": "Tick step 3: sweep",
+      "explain": "After going live and admitting a batch, every tick calls `reclaimExpired`, so units come back within ~10 s instead of waiting up to ~48 h for TTL.",
+      "path": "api/src/admitter.ts",
+      "anchor": "const reclaimed = await reclaimExpired(dropId, now);",
+      "line": 54
+     },
+     {
+      "title": "Query the drop's holds",
+      "explain": "It queries `PK = DROP#id AND begins_with(SK, 'RES#')` and keeps HELD items with `expiresAt <= now`. The filter runs after the read, so every RES item is read; this is marked as a `shortcut:` in the code. It pages with `LastEvaluatedKey`.",
+      "path": "api/src/expiry.ts",
+      "anchor": "FilterExpression: '#status = :held AND expiresAt <= :now',",
+      "line": 62
+     },
+     {
+      "title": "Reclaim each, safely under races",
+      "explain": "Each item goes to `reclaim`. If two sweeps race, only one conditional delete succeeds; the other gets `TransactionCanceledException` and returns false. The test checks that `a + b` is 1.",
+      "path": "api/src/expiry.ts",
+      "anchor": "export async function reclaim(dropId: string, userId: string, expiresAt: number, now: number): Promise<boolean> {",
+      "line": 18
+     },
+     {
+      "title": "Stream is filtered before Lambda",
+      "explain": "The event source mapping only invokes restock for REMOVEs made by the TTL service and for changes to META items. Without the filter, every join and reserve would invoke it for nothing.",
+      "path": "infra/template.yaml",
+      "anchor": "- Pattern: '{\"eventName\": [\"REMOVE\"], \"userIdentity\": {\"type\": [\"Service\"]}}'",
+      "line": 297
+     },
+     {
+      "title": "Only TTL deletes of HELD holds count",
+      "explain": "Deletes done by our own `reclaim` already restocked, and they don't carry the `dynamodb.amazonaws.com` service identity, so they are ignored. So are CONFIRMED items, IDEM records and RESTOCK markers.",
+      "path": "api/src/handlers/restock.ts",
+      "anchor": "const byTtl = record.userIdentity?.type === 'Service' && record.userIdentity?.principalId === 'dynamodb.amazonaws.com';",
+      "line": 19
+     },
+     {
+      "title": "Restock once with a marker",
+      "explain": "`restockAfterTtl` puts `RESTOCK#<userId>#<expiresAt>` only if it doesn't exist and adds 1 to remaining, in one transaction. A duplicate delivery fails on the marker and returns false. If the drop is gone it also returns false, rather than blocking the stream shard.",
+      "path": "api/src/expiry.ts",
+      "anchor": "if (marker?.Code === 'ConditionalCheckFailed') return false; // duplicate delivery: already restocked",
+      "line": 103
+     },
+     {
+      "title": "Oversell detector and failure handling",
+      "explain": "Any META change that leaves `remaining < 0` emits an `Oversell` metric as a specially shaped log line (EMF), which a CloudWatch alarm watches. On an unexpected error the handler reports that record's sequence number, so Lambda retries from it in order (after 10 tries, it goes to the DLQ).",
+      "path": "api/src/handlers/restock.ts",
+      "anchor": "metric('Oversell', { dropId: String(newImage.PK).slice('DROP#'.length), remaining: newImage.remaining });",
+      "line": 28
+     }
+    ]
+   },
+   {
+    "title": "See my orders",
+    "story": "After buying, Sam clicks \"My orders\". The app lists Sam's orders newest first, for example \"Curbside 500 Chalk, 3f2a9c1d, $160.00, Confirmed\".",
+    "steps": [
+     {
+      "title": "Orders view fetches the list",
+      "explain": "`Orders` calls `GET /me/orders` once on mount. For each distinct dropId it then fetches `/drops/{id}` to show the item name. If a name fails to load, only the item column falls back to the id.",
+      "path": "web/src/Orders.tsx",
+      "anchor": "call<{ orders: Order[] }>('/me/orders').then(",
+      "line": 14
+     },
+     {
+      "title": "Handler identifies the user",
+      "explain": "The handler takes the user only from the token, never from a URL parameter, so nobody can list another user's orders.",
+      "path": "api/src/handlers/my-orders.ts",
+      "anchor": "const userId = await requireUser(event);",
+      "line": 5
+     },
+     {
+      "title": "Query the user's partition",
+      "explain": "`listOrders` queries `PK = USER#<id> AND begins_with(SK, 'ORDER#')`. The SK starts with an ISO timestamp, so `ScanIndexForward: false` gives newest first. The limit is 50 with no pagination, a marked shortcut.",
+      "path": "api/src/orders.ts",
+      "anchor": "ScanIndexForward: false, // newest first: the SK starts with the ISO timestamp",
+      "line": 9
+     },
+     {
+      "title": "Return only public fields",
+      "explain": "It maps each item to `{orderId, dropId, priceCents, status, createdAt}`, dropping the keys and `paymentId`. The web app renders that list.",
+      "path": "api/src/orders.ts",
+      "anchor": "return Items.map(({ orderId, dropId, priceCents, status, createdAt }) => ({ orderId, dropId, priceCents, status, createdAt }));",
+      "line": 12
+     }
+    ]
+   },
+   {
+    "title": "Deploy, seed, load-test and verify in AWS",
+    "story": "An operator deploys stack `dropline-dev` with `make deploy` (AWS_REGION, SAM_BUCKET and CFN_EXEC_ROLE_ARN set), then creates drop `demo` with `DROP_ID=demo STARTS_IN=120 STOCK=500 make seed`. They run `make load`, where k6 sends 500 virtual shoppers through the whole journey. Then `make verify` reads the table and exits 1 if any hard rule, such as \"remaining >= 0\", is broken.",
+    "steps": [
+     {
+      "title": "Build and deploy with SAM",
+      "explain": "`make deploy` runs `sam build` (esbuild bundles each handler) and `sam deploy` with a CloudFormation execution role. docs/DEPLOY.md covers the one-time setup: SSM secret, bucket, OIDC roles, budget alarm.",
+      "path": "Makefile",
+      "anchor": "deploy:",
+      "line": 39
+     },
+     {
+      "title": "One Lambda per route, throttled API",
+      "explain": "template.yaml defines the table (TTL on `expiresAt`, Stream with NEW_AND_OLD_IMAGES), the queues, and one function per route, each with only the IAM actions it needs. The HTTP API is throttled to 200 rps, so clients see 429 and back off.",
+      "path": "infra/template.yaml",
+      "anchor": "ThrottlingRateLimit: 200 # caps cost and protects the table; clients see 429 and back off",
+      "line": 108
+     },
+     {
+      "title": "Seed a drop without overwriting",
+      "explain": "seed-drop.mjs puts the META item with `attribute_not_exists(PK)`, so it can never reset a live drop's stock. The admitter only ticks the drop named by the `DropId` stack parameter.",
+      "path": "api/scripts/seed-drop.mjs",
+      "anchor": "ConditionExpression: 'attribute_not_exists(PK)',",
+      "line": 20
+     },
+     {
+      "title": "Admitter runs on a schedule",
+      "explain": "In AWS, the admitter is triggered by an EventBridge rule every minute and ticks as in use case 1.",
+      "path": "infra/template.yaml",
+      "anchor": "Tick: { Type: Schedule, Properties: { Schedule: rate(1 minute) } }",
+      "line": 265
+     },
+     {
+      "title": "k6 plays each shopper",
+      "explain": "Each virtual user does session -> join -> poll until admitted -> reserve -> checkout with one idempotency key, the same way the web app does. When an iteration ends, it starts again as a new shopper.",
+      "path": "load/drop.js",
+      "anchor": "export default function () {",
+      "line": 56
+     },
+     {
+      "title": "409 counts as a correct answer",
+      "explain": "SOLD_OUT and ALREADY_RESERVED are expected under load, so k6 treats 409 as a success. 429 and 5xx count as failures.",
+      "path": "load/drop.js",
+      "anchor": "http.setResponseCallback(http.expectedStatuses({ min: 200, max: 299 }, 409));",
+      "line": 40
+     },
+     {
+      "title": "Verify the invariants from the table",
+      "explain": "verify.ts reads META and all RES items strongly, and the orders by drop through GSI1 (eventually consistent, so run it a few seconds after the test). It prints PASS/FAIL/WARN per rule and exits 1 on a hard failure.",
+      "path": "load/verify.ts",
+      "anchor": "if (rules.some((r) => r.hard && !r.ok)) process.exit(1);",
+      "line": 59
+     }
+    ]
+   }
+  ],
+  "flow": [
+   {
+    "id": 1,
+    "parent": 0,
+    "name": "web/src/main.tsx",
+    "when": "always, when the browser loads the page",
+    "what": "Mounts the React `App` into `#root` inside `StrictMode`.",
+    "cases": [
+     1,
+     2,
+     3,
+     4,
+     6
+    ],
+    "path": "web/src/main.tsx",
+    "anchor": "createRoot(document.getElementById('root')!).render(",
+    "line": 6
+   },
+   {
+    "id": 2,
+    "parent": 1,
+    "name": "App",
+    "when": "always",
+    "what": "A state machine over steps (start, queued, admitted, held, expired, soldOut, done). It polls the drop every 5 s and the queue position every 2 s, and wires the Join, Reserve and Pay buttons.",
+    "cases": [
+     1,
+     2,
+     3,
+     4,
+     6
+    ],
+    "path": "web/src/App.tsx",
+    "anchor": "export function App() {",
+    "line": 48
+   },
+   {
+    "id": 3,
+    "parent": 2,
+    "name": "call",
+    "when": "every API request from the UI",
+    "what": "fetch wrapper: adds the Bearer token, turns `{error:{code,message}}` into `ApiError`, and starts a fresh session once on a 401.",
+    "cases": [
+     1,
+     2,
+     3,
+     4,
+     6
+    ],
+    "path": "web/src/api.ts",
+    "anchor": "export async function call<T>(path: string, init: Init = {}, retried = false): Promise<T> {",
+    "line": 43
+   },
+   {
+    "id": 4,
+    "parent": 3,
+    "name": "newSession",
+    "when": "only if no token is stored, or after a 401",
+    "what": "POST /session once (the promise is shared between concurrent callers) and stores the token in localStorage.",
+    "cases": [
+     1
+    ],
+    "path": "web/src/api.ts",
+    "anchor": "function newSession(): Promise<string> {",
+    "line": 29
+   },
+   {
+    "id": 5,
+    "parent": 2,
+    "name": "checkout (web)",
+    "when": "Pay clicked",
+    "what": "Makes one idempotency key and POSTs /drops/{id}/checkout with identical bytes, retrying up to 4 times on network errors, 429 or 5xx.",
+    "cases": [
+     3,
+     4
+    ],
+    "path": "web/src/api.ts",
+    "anchor": "export async function checkout(dropId: string): Promise<Order> {",
+    "line": 77
+   },
+   {
+    "id": 6,
+    "parent": 2,
+    "name": "Orders",
+    "when": "My orders view is open",
+    "what": "Loads GET /me/orders, then drop names per dropId.",
+    "cases": [
+     6
+    ],
+    "path": "web/src/Orders.tsx",
+    "anchor": "export function Orders() {",
+    "line": 6
+   },
+   {
+    "id": 7,
+    "parent": 0,
+    "name": "api/scripts/local-server.ts createServer",
+    "when": "`make dev-api`, local development only",
+    "what": "A Node HTTP server on :3001 that stands in for API Gateway, EventBridge and SQS. It matches a route regex, builds a minimal API Gateway event and calls the real handler.",
+    "cases": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "path": "api/scripts/local-server.ts",
+    "anchor": "createServer(async (req, res) => {",
+    "line": 55
+   },
+   {
+    "id": 8,
+    "parent": 7,
+    "name": "local-env",
+    "when": "always, first import",
+    "what": "Sets default env vars (TABLE_NAME=dropline, DYNAMO_ENDPOINT, TOKEN_SECRET, DROP_ID=demo, BATCH_SIZE=2). It must load before db.ts, which reads TABLE_NAME at import time.",
+    "cases": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "path": "api/scripts/local-env.ts",
+    "anchor": "process.env.TABLE_NAME ??= 'dropline';",
+    "line": 2
+   },
+   {
+    "id": 9,
+    "parent": 7,
+    "name": "seed",
+    "when": "at startup, only if drop `demo` doesn't exist",
+    "what": "Puts a SCHEDULED drop with 500 units at 16000 cents that opens one minute from now.",
+    "cases": [
+     1
+    ],
+    "path": "api/scripts/local-server.ts",
+    "anchor": "async function seed() {",
+    "line": 41
+   },
+   {
+    "id": 10,
+    "parent": 7,
+    "name": "route (http.ts)",
+    "when": "every request that matches a route",
+    "what": "Wrapper around every API handler: returns `AppError` as `{error:{code,message}}` and anything else as a logged 500. In AWS, API Gateway calls these same handlers, one Lambda per route (infra/template.yaml).",
+    "cases": [
+     1,
+     2,
+     3,
+     4,
+     6
+    ],
+    "path": "api/src/http.ts",
+    "anchor": "export function route(fn: (event: APIGatewayProxyEventV2) => Promise<APIGatewayProxyStructuredResultV2>) {",
+    "line": 15
+   },
+   {
+    "id": 11,
+    "parent": 10,
+    "name": "requireUser",
+    "when": "every route except POST /session",
+    "what": "Takes the Bearer token from the header and returns the userId, or throws 401 UNAUTHORIZED.",
+    "cases": [
+     1,
+     2,
+     3,
+     4,
+     6
+    ],
+    "path": "api/src/http.ts",
+    "anchor": "export async function requireUser(event: APIGatewayProxyEventV2): Promise<string> {",
+    "line": 28
+   },
+   {
+    "id": 12,
+    "parent": 11,
+    "name": "getSecret",
+    "when": "each call; cached after the first",
+    "what": "Returns TOKEN_SECRET from the environment (local/tests), or fetches the SSM SecureString once per cold start.",
+    "cases": [
+     1,
+     2,
+     3,
+     4,
+     6
+    ],
+    "path": "api/src/token.ts",
+    "anchor": "export async function getSecret(): Promise<string> {",
+    "line": 29
+   },
+   {
+    "id": 13,
+    "parent": 11,
+    "name": "verifyToken",
+    "when": "always after getSecret",
+    "what": "Recomputes the HMAC, compares it with timingSafeEqual and checks expiry.",
+    "cases": [
+     1,
+     2,
+     3,
+     4,
+     6
+    ],
+    "path": "api/src/token.ts",
+    "anchor": "export function verifyToken(token: string, secret: string, now: number): string | null {",
+    "line": 14
+   },
+   {
+    "id": 14,
+    "parent": 10,
+    "name": "session handler",
+    "when": "POST /session",
+    "what": "Makes a random userId and returns 201 {userId, token}.",
+    "cases": [
+     1
+    ],
+    "path": "api/src/handlers/session.ts",
+    "anchor": "export const handler = route(async () => {",
+    "line": 6
+   },
+   {
+    "id": 15,
+    "parent": 14,
+    "name": "signToken",
+    "when": "always",
+    "what": "Builds `<userId>.<exp>.<hmac>` with a 24 h expiry.",
+    "cases": [
+     1
+    ],
+    "path": "api/src/token.ts",
+    "anchor": "export function signToken(userId: string, secret: string, now: number): string {",
+    "line": 9
+   },
+   {
+    "id": 16,
+    "parent": 10,
+    "name": "get-drop handler",
+    "when": "GET /drops/{id}",
+    "what": "Checks the token, returns 200 with the drop details.",
+    "cases": [
+     1,
+     6
+    ],
+    "path": "api/src/handlers/get-drop.ts",
+    "anchor": "export const handler = route(async (event) => {",
+    "line": 4
+   },
+   {
+    "id": 17,
+    "parent": 16,
+    "name": "getDrop",
+    "when": "always",
+    "what": "Eventually consistent GetItem on DROP#id/META; 404 DROP_NOT_FOUND if missing.",
+    "cases": [
+     1,
+     6
+    ],
+    "path": "api/src/drops.ts",
+    "anchor": "export async function getDrop(dropId: string) {",
+    "line": 6
+   },
+   {
+    "id": 18,
+    "parent": 10,
+    "name": "join-queue handler",
+    "when": "POST /drops/{id}/queue",
+    "what": "Checks the token, returns 200 {ticketNo}.",
+    "cases": [
+     1
+    ],
+    "path": "api/src/handlers/join-queue.ts",
+    "anchor": "export const handler = route(async (event) => {",
+    "line": 4
+   },
+   {
+    "id": 19,
+    "parent": 18,
+    "name": "joinQueue",
+    "when": "always",
+    "what": "Returns an existing ticket, or runs atomic `ADD nextTicket 1` on META (404 or 409 DROP_ENDED if that fails) and then a conditional put of TICKET#user.",
+    "cases": [
+     1
+    ],
+    "path": "api/src/queue.ts",
+    "anchor": "export async function joinQueue(dropId: string, userId: string, now = Math.floor(Date.now() / 1000)) {",
+    "line": 15
+   },
+   {
+    "id": 20,
+    "parent": 10,
+    "name": "queue-me handler",
+    "when": "GET /drops/{id}/queue/me",
+    "what": "Checks the token, returns the position.",
+    "cases": [
+     1
+    ],
+    "path": "api/src/handlers/queue-me.ts",
+    "anchor": "export const handler = route(async (event) => {",
+    "line": 4
+   },
+   {
+    "id": 21,
+    "parent": 20,
+    "name": "myPosition",
+    "when": "always",
+    "what": "Strong read of the ticket (404 NOT_IN_QUEUE if missing), eventual read of META.",
+    "cases": [
+     1
+    ],
+    "path": "api/src/queue.ts",
+    "anchor": "export async function myPosition(dropId: string, userId: string) {",
+    "line": 56
+   },
+   {
+    "id": 22,
+    "parent": 21,
+    "name": "queuePosition",
+    "when": "always",
+    "what": "Pure maths: position = max(0, ticketNo - admittedUpTo); admitted when ticketNo <= admittedUpTo.",
+    "cases": [
+     1
+    ],
+    "path": "api/src/queue.ts",
+    "anchor": "export function queuePosition(ticketNo: number, admittedUpTo: number) {",
+    "line": 8
+   },
+   {
+    "id": 23,
+    "parent": 10,
+    "name": "reserve handler",
+    "when": "POST /drops/{id}/reserve",
+    "what": "Checks the token, returns 201 with the hold.",
+    "cases": [
+     2,
+     4
+    ],
+    "path": "api/src/handlers/reserve.ts",
+    "anchor": "export const handler = route(async (event) => {",
+    "line": 4
+   },
+   {
+    "id": 24,
+    "parent": 23,
+    "name": "reserve",
+    "when": "always",
+    "what": "Strong read of the ticket, then one TransactWrite that decrements META (conditioned on stock, LIVE and admission) and puts RES HELD. Retries conflicts up to 5 times.",
+    "cases": [
+     2,
+     4
+    ],
+    "path": "api/src/reserve.ts",
+    "anchor": "export async function reserve(dropId: string, userId: string, now = Math.floor(Date.now() / 1000)) {",
+    "line": 14
+   },
+   {
+    "id": 25,
+    "parent": 24,
+    "name": "reclaim",
+    "when": "only if the user's existing hold is HELD and already expired",
+    "what": "Conditional delete of that exact hold plus remaining + 1, in one transaction; then reserve retries.",
+    "cases": [
+     4
+    ],
+    "path": "api/src/expiry.ts",
+    "anchor": "export async function reclaim(dropId: string, userId: string, expiresAt: number, now: number): Promise<boolean> {",
+    "line": 18
+   },
+   {
+    "id": 26,
+    "parent": 24,
+    "name": "reserveError",
+    "when": "transaction cancelled for another reason",
+    "what": "Maps the cancellation reasons to ALREADY_RESERVED, DROP_NOT_FOUND, DROP_NOT_LIVE, NOT_ADMITTED or SOLD_OUT; null means conflict, so retry.",
+    "cases": [
+     2
+    ],
+    "path": "api/src/reserve.ts",
+    "anchor": "export function reserveError(reasons: CancellationReason[], ticketNo: number): AppError | null {",
+    "line": 76
+   },
+   {
+    "id": 27,
+    "parent": 10,
+    "name": "checkout handler",
+    "when": "POST /drops/{id}/checkout",
+    "what": "Checks the token, passes the key header and raw body on, and returns the saved status and body as they are.",
+    "cases": [
+     3,
+     4
+    ],
+    "path": "api/src/handlers/checkout.ts",
+    "anchor": "export const handler = route(async (event) => {",
+    "line": 4
+   },
+   {
+    "id": 28,
+    "parent": 27,
+    "name": "checkout",
+    "when": "always",
+    "what": "Validates, then loops: replay check, pre-check and charge, commit transaction, enqueue fulfilment.",
+    "cases": [
+     3,
+     4
+    ],
+    "path": "api/src/checkout.ts",
+    "anchor": "export async function checkout(input: {",
+    "line": 57
+   },
+   {
+    "id": 29,
+    "parent": 28,
+    "name": "requestHash",
+    "when": "after the key and body are validated",
+    "what": "SHA-256 of userId, dropId and the raw body, stored with the IDEM record.",
+    "cases": [
+     3,
+     4
+    ],
+    "path": "api/src/checkout.ts",
+    "anchor": "export function requestHash(userId: string, dropId: string, body: string): string {",
+    "line": 23
+   },
+   {
+    "id": 30,
+    "parent": 28,
+    "name": "savedResponse",
+    "when": "at the top of every attempt",
+    "what": "Strong read of IDEM#key: returns the saved response, or throws 422 on a hash mismatch.",
+    "cases": [
+     3,
+     4
+    ],
+    "path": "api/src/checkout.ts",
+    "anchor": "async function savedResponse(key: string, hash: string): Promise<Saved | null> {",
+    "line": 48
+   },
+   {
+    "id": 31,
+    "parent": 28,
+    "name": "holdError",
+    "when": "first attempt, before charging",
+    "what": "NO_RESERVATION 409, ALREADY_PURCHASED 409, HOLD_EXPIRED 410, or null if the hold can be bought.",
+    "cases": [
+     3,
+     4
+    ],
+    "path": "api/src/checkout.ts",
+    "anchor": "export function holdError(res: Record<string, unknown> | undefined, now: number): AppError | null {",
+    "line": 28
+   },
+   {
+    "id": 32,
+    "parent": 28,
+    "name": "mockPayments.charge",
+    "when": "only if the hold is valid",
+    "what": "Mock charge; returns `pay_<idempotencyKey>`. A real gateway would implement `PaymentGateway`.",
+    "cases": [
+     3,
+     4
+    ],
+    "path": "api/src/payments.ts",
+    "anchor": "async charge({ idempotencyKey }) {",
+    "line": 9
+   },
+   {
+    "id": 33,
+    "parent": 28,
+    "name": "checkoutError",
+    "when": "commit transaction cancelled",
+    "what": "IDEM condition failed -> null (go round and replay); RES condition failed -> holdError; anything else -> null (conflict).",
+    "cases": [
+     3,
+     4
+    ],
+    "path": "api/src/checkout.ts",
+    "anchor": "export function checkoutError(reasons: CancellationReason[], now: number): AppError | null {",
+    "line": 36
+   },
+   {
+    "id": 34,
+    "parent": 28,
+    "name": "mockPayments.refund",
+    "when": "only if checkoutError returned an error (we charged but can't sell)",
+    "what": "Mock refund (does nothing), called before the error is thrown.",
+    "cases": [
+     4
+    ],
+    "path": "api/src/payments.ts",
+    "anchor": "async refund() {},",
+    "line": 12
+   },
+   {
+    "id": 35,
+    "parent": 28,
+    "name": "sqs.send",
+    "when": "after a successful commit",
+    "what": "Sends {orderId, userId, dropId} to the fulfilment queue. Failure is only logged. Locally this function is replaced to call `fulfil`.",
+    "cases": [
+     3
+    ],
+    "path": "api/src/checkout.ts",
+    "anchor": "await sqs.send(new SendMessageCommand({",
+    "line": 164
+   },
+   {
+    "id": 36,
+    "parent": 35,
+    "name": "fulfil (local stub)",
+    "when": "local server only",
+    "what": "local-server.ts overrides `sqs.send` so the message body goes straight to `fulfil`.",
+    "cases": [
+     3
+    ],
+    "path": "api/scripts/local-server.ts",
+    "anchor": "sqs.send = (async (cmd: { input: { MessageBody: string } }) => {",
+    "line": 36
+   },
+   {
+    "id": 37,
+    "parent": 10,
+    "name": "my-orders handler",
+    "when": "GET /me/orders",
+    "what": "Checks the token, returns {orders}.",
+    "cases": [
+     6
+    ],
+    "path": "api/src/handlers/my-orders.ts",
+    "anchor": "export const handler = route(async (event) => {",
+    "line": 4
+   },
+   {
+    "id": 38,
+    "parent": 37,
+    "name": "listOrders",
+    "when": "always",
+    "what": "Queries USER#id with begins_with ORDER#, newest first, limit 50.",
+    "cases": [
+     6
+    ],
+    "path": "api/src/orders.ts",
+    "anchor": "export async function listOrders(userId: string) {",
+    "line": 4
+   },
+   {
+    "id": 39,
+    "parent": 7,
+    "name": "tick (local timer)",
+    "when": "once at startup, then every 10 s",
+    "what": "Locally replaces the EventBridge schedule by calling the admitter's `tick` directly.",
+    "cases": [
+     1,
+     5
+    ],
+    "path": "api/scripts/local-server.ts",
+    "anchor": "const run = () => tick(DROP_ID, BATCH).catch((err) => console.error('tick failed', err));",
+    "line": 74
+   },
+   {
+    "id": 40,
+    "parent": 39,
+    "name": "tick",
+    "when": "always",
+    "what": "Strong read of META; goes live, admits a batch, sweeps expired holds. Safe to run twice in one 10 s window.",
+    "cases": [
+     1,
+     5
+    ],
+    "path": "api/src/admitter.ts",
+    "anchor": "export async function tick(dropId: string, batchSize: number, now = Math.floor(Date.now() / 1000)) {",
+    "line": 21
+   },
+   {
+    "id": 41,
+    "parent": 40,
+    "name": "updateIf (go live)",
+    "when": "only if status is SCHEDULED and startsAt has passed",
+    "what": "Conditional SET status = LIVE; a failed condition returns false instead of throwing.",
+    "cases": [
+     1
+    ],
+    "path": "api/src/admitter.ts",
+    "anchor": "async function updateIf(params: ConstructorParameters<typeof UpdateCommand>[0]): Promise<boolean> {",
+    "line": 10
+   },
+   {
+    "id": 42,
+    "parent": 40,
+    "name": "updateIf (admit batch)",
+    "when": "when the drop is LIVE",
+    "what": "admittedUpTo += batch and lastAdmitTick = window, only if lastAdmitTick < window.",
+    "cases": [
+     1
+    ],
+    "path": "api/src/admitter.ts",
+    "anchor": "ConditionExpression: '#status = :live AND (attribute_not_exists(lastAdmitTick) OR lastAdmitTick < :window)',",
+    "line": 48
+   },
+   {
+    "id": 43,
+    "parent": 40,
+    "name": "reclaimExpired",
+    "when": "when the drop is LIVE",
+    "what": "Queries the drop's RES# items, filters HELD and expired, pages through all of them.",
+    "cases": [
+     5
+    ],
+    "path": "api/src/expiry.ts",
+    "anchor": "export async function reclaimExpired(dropId: string, now = Math.floor(Date.now() / 1000)): Promise<number> {",
+    "line": 53
+   },
+   {
+    "id": 44,
+    "parent": 43,
+    "name": "reclaim",
+    "when": "for each expired HELD hold found",
+    "what": "Conditional delete of the hold plus remaining + 1; returns false if someone else handled it.",
+    "cases": [
+     5
+    ],
+    "path": "api/src/expiry.ts",
+    "anchor": "ConditionExpression: '#status = :held AND expiresAt = :exp AND expiresAt <= :now',",
+    "line": 27
+   },
+   {
+    "id": 45,
+    "parent": 0,
+    "name": "admitter Lambda handler",
+    "when": "EventBridge, every minute (AWS)",
+    "what": "Reads DROP_ID and BATCH_SIZE, runs up to 6 ticks 10 s apart, and stops early if the drop isn't live or starting within 60 s.",
+    "cases": [
+     1,
+     5
+    ],
+    "path": "api/src/handlers/admitter.ts",
+    "anchor": "export const handler = async (): Promise<void> => {",
+    "line": 6
+   },
+   {
+    "id": 46,
+    "parent": 45,
+    "name": "tick",
+    "when": "up to 6 times per invocation",
+    "what": "Same `tick` as above (go live, admit, sweep).",
+    "cases": [
+     1,
+     5
+    ],
+    "path": "api/src/admitter.ts",
+    "anchor": "const window = Math.floor(now / TICK_SECONDS);",
+    "line": 43
+   },
+   {
+    "id": 47,
+    "parent": 0,
+    "name": "restock Lambda handler",
+    "when": "DynamoDB Stream batch (filtered to TTL removes and META changes)",
+    "what": "Handles records in order; restocks TTL-deleted HELD holds and detects oversells. Reports the first failed record.",
+    "cases": [
+     5
+    ],
+    "path": "api/src/handlers/restock.ts",
+    "anchor": "export const handler = async (event: DynamoDBStreamEvent): Promise<DynamoDBBatchResponse> => {",
+    "line": 12
+   },
+   {
+    "id": 48,
+    "parent": 47,
+    "name": "restockAfterTtl",
+    "when": "only for a TTL REMOVE of a HELD RES# item",
+    "what": "Transaction: put a RESTOCK marker if it doesn't exist, plus remaining + 1. Duplicates and missing drops return false.",
+    "cases": [
+     5
+    ],
+    "path": "api/src/expiry.ts",
+    "anchor": "export async function restockAfterTtl(dropId: string, userId: string, expiresAt: number, now: number): Promise<boolean> {",
+    "line": 77
+   },
+   {
+    "id": 49,
+    "parent": 47,
+    "name": "metric('Oversell')",
+    "when": "only if a META new image has remaining < 0",
+    "what": "Writes an EMF log line that CloudWatch turns into the Oversell metric, which is alarmed.",
+    "cases": [
+     5
+    ],
+    "path": "api/src/log.ts",
+    "anchor": "export function metric(name: string, fields: Record<string, unknown> = {}): void {",
+    "line": 3
+   },
+   {
+    "id": 50,
+    "parent": 0,
+    "name": "fulfil Lambda handler",
+    "when": "SQS batch from the fulfilment queue (AWS)",
+    "what": "Calls `fulfil` per message and returns only the failed message ids, so only those are retried (DLQ after 3 tries).",
+    "cases": [
+     3
+    ],
+    "path": "api/src/handlers/fulfil.ts",
+    "anchor": "export const handler = async (event: SQSEvent): Promise<SQSBatchResponse> => {",
+    "line": 23
+   },
+   {
+    "id": 51,
+    "parent": 50,
+    "name": "fulfil",
+    "when": "per message",
+    "what": "Validates the message, skips it if RECEIPT#orderId exists, otherwise logs \"receipt sent\" and writes the marker.",
+    "cases": [
+     3
+    ],
+    "path": "api/src/handlers/fulfil.ts",
+    "anchor": "export async function fulfil(body: string): Promise<'sent' | 'skipped'> {",
+    "line": 9
+   },
+   {
+    "id": 52,
+    "parent": 0,
+    "name": "create-table.mjs",
+    "when": "`make dev`",
+    "what": "Creates the `dropline` table in DynamoDB Local from test/table.json and turns on TTL on expiresAt.",
+    "cases": [],
+    "path": "api/scripts/create-table.mjs",
+    "anchor": "await client.send(new CreateTableCommand({ ...definition, TableName }));",
+    "line": 16
+   },
+   {
+    "id": 53,
+    "parent": 0,
+    "name": "infra/template.yaml",
+    "when": "`make deploy` (sam build + sam deploy)",
+    "what": "Defines the table, queues, HTTP API, one Lambda per route, the admitter schedule, the stream consumer and the alarms.",
+    "cases": [
+     7
+    ],
+    "path": "infra/template.yaml",
+    "anchor": "ThrottlingRateLimit: 200 # caps cost and protects the table; clients see 429 and back off",
+    "line": 108
+   },
+   {
+    "id": 54,
+    "parent": 0,
+    "name": "seed-drop.mjs",
+    "when": "`make seed`",
+    "what": "Puts a new SCHEDULED drop; refuses to overwrite an existing one.",
+    "cases": [
+     7
+    ],
+    "path": "api/scripts/seed-drop.mjs",
+    "anchor": "await ddb.send(new PutCommand({",
+    "line": 13
+   },
+   {
+    "id": 55,
+    "parent": 0,
+    "name": "load/drop.js",
+    "when": "`make load` (k6 in Docker)",
+    "what": "Each virtual user runs the full shopper journey against the deployed API and counts the outcomes.",
+    "cases": [
+     7
+    ],
+    "path": "load/drop.js",
+    "anchor": "export default function () {",
+    "line": 56
+   },
+   {
+    "id": 56,
+    "parent": 0,
+    "name": "load/verify.ts main",
+    "when": "`make verify`",
+    "what": "Reads META, RES items and GSI1 orders, checks the stock rules, and exits 1 on a hard failure.",
+    "cases": [
+     7
+    ],
+    "path": "load/verify.ts",
+    "anchor": "async function main() {",
+    "line": 22
+   }
+  ],
+  "run": [
+   {
+    "command": "make install",
+    "why": "Runs `npm ci` for the root workspace (api + web). Needs Node 22."
+   },
+   {
+    "command": "make dev",
+    "why": "Starts DynamoDB Local in Docker (port 8000) and creates the `dropline` table with TTL."
+   },
+   {
+    "command": "make dev-api",
+    "why": "Bundles and runs the local API on :3001; seeds drop `demo` opening in a minute and ticks the admitter every 10 s. Run it in its own terminal."
+   },
+   {
+    "command": "make dev-web",
+    "why": "Starts the Vite dev server on :5173, which proxies /api to :3001. Open http://localhost:5173 (several tabs = several shoppers)."
+   },
+   {
+    "command": "make test",
+    "why": "Unit tests (Jest `unit` project); no Docker needed."
+   },
+   {
+    "command": "make test-int",
+    "why": "Recreates DynamoDB Local, then runs the integration tests in band against it (the concurrency races)."
+   },
+   {
+    "command": "npm run test:cov --workspace api",
+    "why": "All tests with coverage; the gate is 85% of lines on api/src (jest.config.js). Needs DynamoDB Local running."
+   },
+   {
+    "command": "make lint",
+    "why": "ESLint over the repo."
+   },
+   {
+    "command": "make typecheck",
+    "why": "`tsc --noEmit` in both workspaces."
+   },
+   {
+    "command": "make down",
+    "why": "Stops the Docker containers."
+   },
+   {
+    "command": "make deploy",
+    "why": "sam build + sam deploy to your AWS account; needs AWS_REGION, SAM_BUCKET, CFN_EXEC_ROLE_ARN (see docs/DEPLOY.md)."
+   },
+   {
+    "command": "DROP_ID=demo STARTS_IN=120 STOCK=500 make seed",
+    "why": "Creates a drop in the deployed table (from docs/DEPLOY.md section 7)."
+   },
+   {
+    "command": "make load",
+    "why": "Runs the k6 load test in the grafana/k6 Docker image against the deployed ApiUrl."
+   },
+   {
+    "command": "make verify",
+    "why": "Checks the stock invariants in the deployed table after a load test."
+   },
+   {
+    "command": "make destroy",
+    "why": "Deletes the whole dropline-dev stack, table included."
+   }
+  ],
+  "parts": [
+   {
+    "name": "Web app (React + Vite)",
+    "role": "The shopper UI: a step state machine in `App`, the queue track in `Line`, the order list in `Orders`. It remembers progress in localStorage so a refresh resumes. Talks to the API only through web/src/api.ts.",
+    "path": "web/src/App.tsx",
+    "anchor": "const stepIndex: Record<Step['name'], number> = { start: 0, queued: 0, admitted: 1, expired: 1, soldOut: 1, held: 2, done: 3 };",
+    "line": 19
+   },
+   {
+    "name": "Web API client",
+    "role": "fetch wrapper with session creation, the error shape, the retry rules (`isRetryable`, `nextPollDelay`) and the idempotent checkout retry loop. Calls the HTTP API (VITE_API_URL, or /api through the Vite proxy).",
+    "path": "web/src/api.ts",
+    "anchor": "export const isRetryable = (err: unknown) =>",
+    "line": 66
+   },
+   {
+    "name": "Local server",
+    "role": "Dev-only stand-in for API Gateway, EventBridge and SQS: routes requests to the real handlers, runs `tick` every 10 s and sends SQS messages straight to `fulfil`. Talks to DynamoDB Local.",
+    "path": "api/scripts/local-server.ts",
+    "anchor": "const routes: [string, RegExp, Handler][] = [",
+    "line": 22
+   },
+   {
+    "name": "HTTP layer and auth",
+    "role": "`route` gives every handler the same error shape; `requireUser` plus token.ts do HMAC session tokens, with the secret from SSM (or TOKEN_SECRET locally).",
+    "path": "api/src/http.ts",
+    "anchor": "export class AppError extends Error {",
+    "line": 4
+   },
+   {
+    "name": "Queue (line) module",
+    "role": "Join the line with an atomic ticket counter, and work out positions. Reads and writes the META and TICKET items.",
+    "path": "api/src/queue.ts",
+    "anchor": "export async function joinQueue(dropId: string, userId: string, now = Math.floor(Date.now() / 1000)) {",
+    "line": 15
+   },
+   {
+    "name": "Reserve module",
+    "role": "The no-oversell transaction, mapping failures to error codes, and conflict retries. Calls expiry.reclaim for stale holds.",
+    "path": "api/src/reserve.ts",
+    "anchor": "export const HOLD_SECONDS = 300;",
+    "line": 11
+   },
+   {
+    "name": "Checkout module and payments",
+    "role": "The idempotent purchase: replay check, pre-check, charge through `PaymentGateway`, a three-item commit (RES, ORDER, IDEM), refund on failure, then the SQS enqueue.",
+    "path": "api/src/checkout.ts",
+    "anchor": "export async function checkout(input: {",
+    "line": 57
+   },
+   {
+    "name": "Expiry module",
+    "role": "Puts expired holds back on sale: `reclaim` (prompt path), `reclaimExpired` (sweep) and `restockAfterTtl` (TTL/Stream backstop with a dedupe marker).",
+    "path": "api/src/expiry.ts",
+    "anchor": "export async function reclaimExpired(dropId: string, now = Math.floor(Date.now() / 1000)): Promise<number> {",
+    "line": 53
+   },
+   {
+    "name": "Admitter",
+    "role": "Scheduled worker: turns a drop LIVE, admits one batch per 10 s window, runs the sweep. Lambda handler in handlers/admitter.ts, logic in admitter.ts.",
+    "path": "api/src/admitter.ts",
+    "anchor": "export const TICK_SECONDS = 10;",
+    "line": 7
+   },
+   {
+    "name": "Restock stream consumer",
+    "role": "DynamoDB Stream Lambda: TTL restock backstop and an independent oversell detector (EMF metric -> CloudWatch alarm).",
+    "path": "api/src/handlers/restock.ts",
+    "anchor": "export const handler = async (event: DynamoDBStreamEvent): Promise<DynamoDBBatchResponse> => {",
+    "line": 12
+   },
+   {
+    "name": "Fulfilment worker",
+    "role": "SQS consumer that \"sends\" the receipt (a log line) once per order, using a RECEIPT marker item.",
+    "path": "api/src/handlers/fulfil.ts",
+    "anchor": "export async function fulfil(body: string): Promise<'sent' | 'skipped'> {",
+    "line": 9
+   },
+   {
+    "name": "Data layer",
+    "role": "One DynamoDB Document client and the single-table key builders. Every module imports these.",
+    "path": "api/src/keys.ts",
+    "anchor": "export const dropKey = (dropId: string) => ({ PK: `DROP#${dropId}`, SK: 'META' });",
+    "line": 2
+   },
+   {
+    "name": "Infrastructure (AWS SAM)",
+    "role": "Everything in AWS: the table (TTL and Stream), SQS queue and DLQ, HTTP API with throttling, 10 Lambdas with least-privilege IAM, the schedule, the alarms.",
+    "path": "infra/template.yaml",
+    "anchor": "Transform: AWS::Serverless-2016-10-31",
+    "line": 2
+   },
+   {
+    "name": "Load and verify tools",
+    "role": "k6 shopper journey against the deployed API, and a script that checks the stock invariants from the table afterwards.",
+    "path": "load/verify.ts",
+    "anchor": "{ rule: 'remaining + HELD + CONFIRMED == totalStock', ok: remaining + held + confirmed === total, hard: false },",
+    "line": 54
+   },
+   {
+    "name": "Tests",
+    "role": "Jest `unit` (pure logic, faked SDK) and `integration` (real conditional writes against DynamoDB Local, a fresh table per file) projects.",
+    "path": "api/jest.config.js",
+    "anchor": "coverageThreshold: { global: { lines: 85 } },",
+    "line": 4
+   }
+  ],
+  "day": [
+   {
+    "when": "Hour 1",
+    "goal": "Get it running locally and see the whole shopper journey once.",
+    "tasks": [
+     {
+      "text": "Run `make install`, `make dev`, then `make dev-api` and `make dev-web` in two terminals. Read README.md and the mermaid diagrams in docs/ARCHITECTURE.md while it starts.",
+      "use_case": 0
+     },
+     {
+      "text": "Open http://localhost:5173 in two browser windows with separate storage (e.g. one private window). Join the line in both before the countdown ends and watch positions move by 2 every 10 s (BATCH_SIZE=2 in local-env.ts).",
+      "use_case": 1
+     },
+     {
+      "text": "In one window reserve and pay; note the order number, then open My orders.",
+      "use_case": 6
+     }
+    ]
+   },
+   {
+    "when": "Hour 2",
+    "goal": "Trace joining and reserving through the code.",
+    "tasks": [
+     {
+      "text": "Follow use case 1 from App.tsx -> api.ts `call` -> local-server.ts routes -> http.ts `route`/`requireUser` -> queue.ts -> admitter.ts `tick`. Write down which reads are strong and which are eventual, and why.",
+      "use_case": 1
+     },
+     {
+      "text": "Read reserve.ts line by line, then run `make test-int` and find the '1,000 users race for 500 units' test in api/test/integration/reserve.test.ts.",
+      "use_case": 2
+     },
+     {
+      "text": "Run `make test` and read test/unit/reserve-retry.test.ts to see how a TransactionConflict is faked.",
+      "use_case": 2
+     }
+    ]
+   },
+   {
+    "when": "Hour 3",
+    "goal": "Understand idempotent checkout and the failure paths.",
+    "tasks": [
+     {
+      "text": "Read checkout.ts with api/test/integration/checkout.test.ts open beside it; map each test to the branch it covers (replay, 422, double click, refund).",
+      "use_case": 3
+     },
+     {
+      "text": "In the browser, open dev tools Network, click Pay, and check that the request carries an `idempotency-key` header and that the local server's console prints 'receipt sent'.",
+      "use_case": 3
+     },
+     {
+      "text": "Temporarily set `HOLD_SECONDS` to 30 in reserve.ts, restart `make dev-api`, reserve, wait for the timer, then click Reserve again. Watch the stale-hold reclaim path in reserve.ts. Revert afterwards.",
+      "use_case": 4
+     }
+    ]
+   },
+   {
+    "when": "Hour 4",
+    "goal": "Learn the background workers that return stock.",
+    "tasks": [
+     {
+      "text": "Read expiry.ts top comment and the three functions, then the restock handler and the Stream FilterCriteria in infra/template.yaml.",
+      "use_case": 5
+     },
+     {
+      "text": "Run `make test-int` and read api/test/integration/expiry.test.ts: duplicate stream delivery, racing sweeps, TTL-then-sweep.",
+      "use_case": 5
+     },
+     {
+      "text": "Reserve in the browser, close that tab, and watch the 'X of 500 left' count go back up within ~10 s of expiry (with the shortened hold from Hour 3, or wait 5 minutes).",
+      "use_case": 5
+     }
+    ]
+   },
+   {
+    "when": "Hour 5",
+    "goal": "Understand deployment and the load-test proof without needing to deploy.",
+    "tasks": [
+     {
+      "text": "Read infra/template.yaml: one function per route, the IAM policies, the admitter schedule and Timeout 70, the DLQ and alarms. Then skim docs/DEPLOY.md sections 0-8.",
+      "use_case": 7
+     },
+     {
+      "text": "Read load/drop.js and load/verify.ts and docs/RESULTS.md; explain why 409 counts as success and which verify rule is only a warning.",
+      "use_case": 7
+     }
+    ]
+   },
+   {
+    "when": "Hour 6",
+    "goal": "Make a small change safely and prove it.",
+    "tasks": [
+     {
+      "text": "Make one change from the `changes` list (e.g. add a field to the drop response), touching the files in the listed order.",
+      "use_case": 1
+     },
+     {
+      "text": "Run `make lint`, `make typecheck`, `make test`, `make test-int`, and click through the browser flow again.",
+      "use_case": 3
+     }
+    ]
+   }
+  ],
+  "changes": [
+   {
+    "want": "Add a new field to the drop (for example a `colorway` string) and show it on the page",
+    "how": "1) Add it to the seeded META item in api/scripts/local-server.ts `seed`, api/scripts/seed-drop.mjs and api/test/integration/seed.ts `putDrop`. 2) Return it from `getDrop` in api/src/drops.ts (it picks fields explicitly). 3) Add it to the `Drop` type in web/src/api.ts. 4) Render it in App.tsx near the price. Delete the local `demo` drop (restart `make dev` with a recreated container) so the new seed runs. Re-test: `make typecheck`, `make test-int` (handlers.test.ts checks the get-drop response), and the browser.",
+    "path": "api/src/drops.ts",
+    "anchor": "priceCents: Item.priceCents,",
+    "line": 14
+   },
+   {
+    "want": "Change how long a hold lasts",
+    "how": "1) Change `HOLD_SECONDS` in api/src/reserve.ts. 2) Update the copy \"holds one for you for 5 minutes\" in web/src/App.tsx and the README. 3) Check `RESTOCK_MARKER_SECONDS`/`IDEM_SECONDS` still comfortably outlive it. Re-test: `make test-int` (expiry.test.ts uses +300 explicitly in 'reserve again', so update that expectation), then the browser timer.",
+    "path": "api/src/reserve.ts",
+    "anchor": "export const HOLD_SECONDS = 300;",
+    "line": 11
+   },
+   {
+    "want": "Add a new API route (for example GET /drops/{id}/stock)",
+    "how": "1) Put the logic in a module under api/src (use keys.ts helpers and `AppError`). 2) Add api/src/handlers/<name>.ts wrapped in `route(...)` and calling `requireUser`. 3) Add the route regex to `routes` in api/scripts/local-server.ts. 4) Add an `AWS::Serverless::Function` to infra/template.yaml with esbuild metadata, a minimal IAM policy (DynamoDB actions plus ssm:GetParameter) and an HttpApi event. 5) Call it from web/src/api.ts `call`. Re-test: add a case to api/test/integration/handlers.test.ts, then `make test-int` and `make typecheck`.",
+    "path": "api/scripts/local-server.ts",
+    "anchor": "['GET', /^\\/me\\/orders$/, myOrders],",
+    "line": 29
+   },
+   {
+    "want": "Change the admission batch size or pace",
+    "how": "Deployed: the `BatchSize` parameter in infra/template.yaml (default 100). Locally: `BATCH_SIZE` in api/scripts/local-env.ts (default 2). The 10 s window is `TICK_SECONDS` in api/src/admitter.ts; the Lambda's 6 ticks and Timeout 70 assume 10 s. Re-test: `make test-int` (queue.test.ts covers tick) and watch the line move in two tabs.",
+    "path": "api/scripts/local-env.ts",
+    "anchor": "process.env.BATCH_SIZE ??= '2';",
+    "line": 10
+   },
+   {
+    "want": "Plug in a real payment provider",
+    "how": "1) Implement the `PaymentGateway` interface in api/src/payments.ts (charge must pass `idempotencyKey` to the provider; refund must work). 2) `checkout()` takes an optional `payments`; the handler in api/src/handlers/checkout.ts currently uses the default `mockPayments`, so pass the real one there or change the default. 3) Store the provider secret like the token secret (SSM) and add IAM in template.yaml. Re-test: checkout.test.ts (it spies on mockPayments, so keep tests on the mock or inject one).",
+    "path": "api/src/payments.ts",
+    "anchor": "export interface PaymentGateway {",
+    "line": 3
+   },
+   {
+    "want": "Emit a new CloudWatch metric and alarm on it",
+    "how": "1) Call `metric('Name', {...})` from api/src/log.ts at the right spot; it is just a log line, so no IAM is needed. 2) Add an `AWS::CloudWatch::Alarm` in infra/template.yaml with Namespace `DropLine`, following `OversellAlarm`. Re-test: `make test` / `make test-int` (metric output can be captured by spying on console.log, as expiry.test.ts does).",
+    "path": "api/src/log.ts",
+    "anchor": "export function metric(name: string, fields: Record<string, unknown> = {}): void {",
+    "line": 3
+   }
+  ],
+  "gotchas": [
+   {
+    "text": "Import order matters: db.ts throws at import time if TABLE_NAME is missing, so local-server.ts must import './local-env' first, and tests set env vars in test/setup-env.ts (a new random table name per test file).",
+    "path": "api/scripts/local-server.ts",
+    "anchor": "import './local-env'; // must come first: db.ts reads TABLE_NAME when it's imported",
+    "line": 3
+   },
+   {
+    "text": "The index of each item in a TransactWriteItems call is meaningful: cancellation reasons come back in the same order. reserve reads index 1 as RES, checkout reads 0=RES and 2=IDEM. Reordering TransactItems silently breaks the error mapping.",
+    "path": "api/src/checkout.ts",
+    "anchor": "const [res, , idem] = reasons;",
+    "line": 37
+   },
+   {
+    "text": "DynamoDB Local runs transactions one at a time and never raises TransactionConflict, so the integration races pass without ever hitting the retry path. Only the faked unit test and a real AWS load test exercise it.",
+    "path": "api/test/unit/reserve-retry.test.ts",
+    "anchor": "const conflict = () =>",
+    "line": 8
+   },
+   {
+    "text": "Nothing in the code ever sets a drop's status to ENDED. The UI, joinQueue and tick all handle ENDED, but you would have to set it by hand in the table.",
+    "path": "api/src/queue.ts",
+    "anchor": "throw new AppError(409, 'DROP_ENDED', 'This drop has ended');",
+    "line": 38
+   },
+   {
+    "text": "Locally there is no SQS: local-server.ts replaces `sqs.send` at runtime so checkout calls `fulfil` directly. That is why `sqs` is exported from checkout.ts; tests use jest.spyOn on the same object.",
+    "path": "api/scripts/local-server.ts",
+    "anchor": "sqs.send = (async (cmd: { input: { MessageBody: string } }) => {",
+    "line": 36
+   },
+   {
+    "text": "Idempotency compares the raw body bytes. A client that retries with even slightly different JSON (key order, whitespace) gets 422 IDEMPOTENCY_KEY_REUSED. The web client keeps the body as a fixed string for this reason.",
+    "path": "web/src/api.ts",
+    "anchor": "body: JSON.stringify({ paymentToken: 'tok_mock' }), // identical bytes every retry, or the server returns 422",
+    "line": 83
+   },
+   {
+    "text": "Display reads (drop details, queue position) are eventually consistent and can be ~1 s stale. Don't 'fix' a UI glitch by trusting them for decisions; the conditions in the transactions are what guard stock and admission.",
+    "path": "api/src/queue.ts",
+    "anchor": "// Eventually consistent: this is polled every 2 s and only displayed. Reserve re-checks admission itself.",
+    "line": 59
+   },
+   {
+    "text": "Local and AWS differ: locally BATCH_SIZE is 2 and `tick` runs on a setInterval; in AWS the batch is 100 and an EventBridge rule runs 6 ticks per minute. The admitter only ever handles one drop, named by DROP_ID.",
+    "path": "api/src/handlers/admitter.ts",
+    "anchor": "// shortcut: one drop at a time, named by DROP_ID. Upgrade: keep an item listing live drops and tick each one.",
+    "line": 5
+   },
+   {
+    "text": "DynamoDB Local's in-memory store grows with every run and slows down, which is why `make test-int` force-recreates the container. If integration tests get slow after manual runs, recreate it.",
+    "path": "Makefile",
+    "anchor": "# --force-recreate: DynamoDB Local's in-memory store grows with every run (157 MiB -> 787 MiB seen) and slows down.",
+    "line": 24
+   },
+   {
+    "text": "Some referenced files are not in this checkout: README links docs/INTERVIEW.md, local-env.ts mentions .env.example, and README/DEPLOY.md describe GitHub Actions CI, but there is no .github directory.",
+    "path": "README.md",
+    "anchor": "- [Interview notes](docs/INTERVIEW.md): design questions and answers",
+    "line": 50
+   }
+  ],
+  "glossary": [
+   {
+    "term": "Drop",
+    "meaning": "One limited release: a fixed stock of one item that goes on sale at `startsAt`. Stored as the META item `DROP#<id>`/`META`."
+   },
+   {
+    "term": "Ticket / the line",
+    "meaning": "A user's place in the queue (`TICKET#<userId>`, `ticketNo` from the atomic `nextTicket` counter)."
+   },
+   {
+    "term": "admittedUpTo",
+    "meaning": "The highest ticket number let in so far. A user may reserve when `ticketNo <= admittedUpTo`. It only ever grows."
+   },
+   {
+    "term": "Admitter / tick / window",
+    "meaning": "The scheduled worker. A tick goes live, admits one batch and sweeps expired holds. A window is `floor(now / 10)`; at most one batch per window."
+   },
+   {
+    "term": "Hold / reservation (RES)",
+    "meaning": "`RES#<userId>` item: status HELD for 5 minutes (`expiresAt`), then CONFIRMED when bought, or reclaimed."
+   },
+   {
+    "term": "Reclaim",
+    "meaning": "Deleting an expired HELD hold ourselves and adding its unit back to `remaining`, in one transaction."
+   },
+   {
+    "term": "Restock marker",
+    "meaning": "`RESTOCK#<userId>#<expiresAt>` item written when the TTL path restocks, so a duplicate stream delivery can't add the unit twice."
+   },
+   {
+    "term": "Idempotency key / IDEM record",
+    "meaning": "Client-chosen key in the `Idempotency-Key` header; `IDEM#<key>` stores the request hash and the exact response, so retries return the same order."
+   },
+   {
+    "term": "Single-table design",
+    "meaning": "All entity types live in one DynamoDB table, told apart by key prefixes in PK/SK (see api/src/keys.ts)."
+   },
+   {
+    "term": "PK / SK / GSI1",
+    "meaning": "Partition key and sort key of the table. GSI1 is a secondary index (`GSI1PK=DROP#id`, `GSI1SK=ORDER#ts`) used to list a drop's orders."
+   },
+   {
+    "term": "Condition expression",
+    "meaning": "A DynamoDB rule checked atomically on the server before a write, e.g. `remaining > :zero`; if false, the write is rejected."
+   },
+   {
+    "term": "TransactWriteItems",
+    "meaning": "An all-or-nothing write of up to 100 items. If cancelled it returns `CancellationReasons`, one per item, in order."
+   },
+   {
+    "term": "ALL_OLD (ReturnValuesOnConditionCheckFailure)",
+    "meaning": "Asks DynamoDB to return the existing item when a condition fails, so the code can tell SOLD_OUT from NOT_ADMITTED and so on."
+   },
+   {
+    "term": "TransactionConflict",
+    "meaning": "Real DynamoDB cancels a transaction when another one touches the same item at the same moment; safe to retry."
+   },
+   {
+    "term": "Strong vs eventual read",
+    "meaning": "`ConsistentRead: true` sees every completed write; the default eventual read may be ~1 s stale and costs half as much."
+   },
+   {
+    "term": "TTL",
+    "meaning": "DynamoDB deletes items whose `expiresAt` (epoch seconds) has passed, with a lag of up to ~48 h. One TTL attribute per table."
+   },
+   {
+    "term": "DynamoDB Stream",
+    "meaning": "An ordered feed of item changes (with old and new images) that triggers the restock Lambda."
+   },
+   {
+    "term": "EMF (Embedded Metric Format)",
+    "meaning": "A JSON log line shaped so CloudWatch turns it into a metric with no API call (api/src/log.ts)."
+   },
+   {
+    "term": "DLQ",
+    "meaning": "Dead-letter queue: fulfilment messages that failed 3 times and stream batches that never succeeded end up here, and an alarm fires."
+   },
+   {
+    "term": "ReportBatchItemFailures",
+    "meaning": "A Lambda batch response listing only the failed records, so only those are retried."
+   },
+   {
+    "term": "AWS SAM",
+    "meaning": "Serverless Application Model: the CloudFormation extension in infra/template.yaml, built and deployed with `sam build` / `sam deploy`."
+   },
+   {
+    "term": "Cold start",
+    "meaning": "The first invocation of a new Lambda container. Module-level code (the DynamoDB client, the cached token secret) runs once per container."
+   },
+   {
+    "term": "DynamoDB Local",
+    "meaning": "Amazon's local DynamoDB emulator in Docker (port 8000), used for dev and integration tests."
+   },
+   {
+    "term": "k6",
+    "meaning": "A load-testing tool; load/drop.js scripts one shopper per virtual user (VU)."
+   },
+   {
+    "term": "Curbside 500 Chalk",
+    "meaning": "The invented demo product name used in the seeds."
+   }
+  ],
+  "checks": [
+   {
+    "question": "Why does reserve use a transaction instead of one conditional UpdateItem on META?",
+    "answer": "Two items must change together: remaining - 1 on META and the new RES hold. If the decrement succeeded but the RES put failed, a unit would be lost forever; a single conditional update can only guard one item.",
+    "path": "api/src/reserve.ts",
+    "anchor": "// One transaction, because two items must change together: if the RES put fails, the decrement must not",
+    "line": 25
+   },
+   {
+    "question": "Two admitter invocations overlap in the same 10 seconds. Why is no batch admitted twice?",
+    "answer": "Both compute the same window = floor(now/10). The admit update only runs if `lastAdmitTick < :window` and sets lastAdmitTick to the window, so the second update fails its condition and `updateIf` returns false.",
+    "path": "api/src/admitter.ts",
+    "anchor": "const window = Math.floor(now / TICK_SECONDS);",
+    "line": 43
+   },
+   {
+    "question": "Twenty checkout requests arrive at once with the same Idempotency-Key. What do they return and how many orders exist?",
+    "answer": "One order. One transaction commits the ORDER and IDEM#key together; the other 19 fail on IDEM's attribute_not_exists, `checkoutError` returns null, the loop replays, and `savedResponse` returns the stored JSON string, so all 20 get identical bytes.",
+    "path": "api/src/checkout.ts",
+    "anchor": "if (idem?.Code === 'ConditionalCheckFailed') return null;",
+    "line": 39
+   },
+   {
+    "question": "Why is the saved checkout response stored as a JSON string and not as a DynamoDB map?",
+    "answer": "DynamoDB maps don't keep key order, so replaying from a map could return the same data with different bytes. Storing the exact string guarantees identical responses on every retry.",
+    "path": "api/src/checkout.ts",
+    "anchor": "// body is the exact JSON string sent the first time. Stored as a string, not a map, because DynamoDB maps don't",
+    "line": 44
+   },
+   {
+    "question": "Why do reserve and checkout decide expiry from `expiresAt <= now` instead of checking whether the RES item still exists?",
+    "answer": "TTL deletion can lag up to ~48 h, so an expired hold may still be in the table. The code treats it as expired by its timestamp; the commit also re-checks `expiresAt > :now` because the hold can run out while the charge is in flight.",
+    "path": "api/src/checkout.ts",
+    "anchor": "// expiresAt > now here, not only in the pre-check: the hold may expire while we were charging.",
+    "line": 121
+   },
+   {
+    "question": "How can an expired hold never be counted back into stock twice, when both the sweep and TTL can remove it?",
+    "answer": "A hold is deleted either by our conditional `reclaim` (which adds +1 in the same transaction) or by TTL, never both. The restock Lambda only acts on REMOVEs carrying the DynamoDB service identity (TTL), and dedupes repeated stream deliveries with a RESTOCK marker put with attribute_not_exists.",
+    "path": "api/src/handlers/restock.ts",
+    "anchor": "// Only TTL deletes carry this identity. Our own deletes (reclaim) already restocked in their transaction.",
+    "line": 18
+   },
+   {
+    "question": "Why can't another user reuse a stolen idempotency key to get someone's order?",
+    "answer": "The request hash covers userId, dropId and the body. A different user's request hashes differently, so `savedResponse` throws 422 IDEMPOTENCY_KEY_REUSED instead of returning the saved order.",
+    "path": "api/src/checkout.ts",
+    "anchor": "// userId is in the hash, so a key replayed by a different user is a mismatch (422), never someone else's order.",
+    "line": 21
+   },
+   {
+    "question": "Why is the queue position read eventually consistent while the ticket is read strongly?",
+    "answer": "The ticket decides whether you exist in the line (a fresh join must be visible). The META part is only displayed, polled every 2 s by every waiting user (the hottest read), and reserve re-checks admission inside its transaction condition.",
+    "path": "api/src/queue.ts",
+    "anchor": "// Eventually consistent: this is polled every 2 s and only displayed. Reserve re-checks admission itself.",
+    "line": 59
+   },
+   {
+    "question": "If the SQS send after a successful checkout fails, what happens to the customer?",
+    "answer": "The order stands and the customer still gets 201; only the receipt is lost, and the failure is logged. This is a known dual-write shortcut; the suggested upgrade is an outbox driven from the Stream.",
+    "path": "api/src/checkout.ts",
+    "anchor": "// shortcut: dual write. If this send fails the order stands but gets no receipt (logged, not retried).",
+    "line": 169
+   },
+   {
+    "question": "Why does the restock handler stop at the first failing record instead of carrying on with the batch?",
+    "answer": "Stream order matters. Returning that record's sequence number as the failure makes Lambda retry from it and everything after it, in order. Records that can never succeed (a missing drop) return false instead of throwing, so they don't block the shard.",
+    "path": "api/src/handlers/restock.ts",
+    "anchor": "// Stream order matters, so stop here: Lambda retries from this record and everything after it.",
+    "line": 32
+   }
+  ]
+ }
+}

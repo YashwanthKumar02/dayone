@@ -1,0 +1,13 @@
+name: Day One guide check
+description: Says which parts of your Day One onboarding guide a pull request puts out of date. No AI, and no data leaves the runner.
+branding: { icon: compass, color: yellow }
+inputs:
+  fail:
+    description: Set to true to fail the check, instead of only warning.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env: { DAYONE_FAIL: '${{ inputs.fail }}' }
+      run: node "$GITHUB_ACTION_PATH/check.js"

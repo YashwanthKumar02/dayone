@@ -1,4 +1,10 @@
 test/**
+trial/**
 .vscode/**
+.claude-plugin/**
+.dayone/**
 *.vsix
 .gitignore
+action.yml
+check.js
+docs/**

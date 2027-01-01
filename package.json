@@ -1,17 +1,19 @@
 {
   "name": "day-one",
-  "displayName": "Day One: understand any codebase",
-  "description": "Follow any project from its entry point through real use cases, and click a line to see when it runs and what it does.",
-  "version": "0.1.0",
+  "displayName": "Day One: Developer Onboarding, Understand & Explain Any Codebase",
+  "description": "Codebase onboarding for new developers: a code tour from the entry point, explain code line by line, architecture diagrams, git history and first tasks. Use Claude, Copilot or your own model.",
+  "version": "0.2.0",
   "publisher": "yashwanthkumar02",
   "license": "MIT",
+  "icon": "media/icon.png",
   "repository": { "type": "git", "url": "https://github.com/YashwanthKumar02/dayone.git" },
-  "engines": { "vscode": "^1.90.0" },
-  "categories": ["Education", "AI", "Other"],
-  "keywords": ["onboarding", "explain code", "code walkthrough", "call flow", "claude"],
+  "engines": { "vscode": "^1.95.0" },
+  "categories": ["Education", "AI", "Visualization"],
+  "keywords": ["onboarding", "developer onboarding", "codebase", "codebase onboarding", "understand codebase", "explain code", "explain codebase", "code explainer", "code tour", "code walkthrough", "code understanding", "call flow", "architecture", "architecture diagram", "documentation", "git history", "ai", "claude", "copilot", "ollama"],
   "main": "./extension.js",
+  "activationEvents": ["workspaceContains:.dayone/questions/*.json"],
   "capabilities": {
-    "untrustedWorkspaces": { "supported": false, "description": "Day One sends project code to Claude." },
+    "untrustedWorkspaces": { "supported": false, "description": "Day One sends project code to the AI you choose." },
     "virtualWorkspaces": false
   },
   "contributes": {
@@ -26,10 +28,24 @@
     },
     "commands": [
       { "command": "dayone.explain", "title": "Explain This Line or Selection", "category": "Day One" },
+      { "command": "dayone.askTeam", "title": "Ask the Team About This Line", "category": "Day One" },
+      { "command": "dayone.chooseAi", "title": "Choose the AI", "category": "Day One" },
       { "command": "dayone.build", "title": "Write the Project Guide", "category": "Day One" }
     ],
+    "configuration": {
+      "title": "Day One",
+      "properties": {
+        "dayone.ai": { "type": "string", "default": "claude", "scope": "application", "description": "The AI to use. Set it with the command “Day One: Choose the AI”." },
+        "dayone.server.url": { "type": "string", "default": "", "scope": "application", "description": "Address of a server that speaks the OpenAI chat format, such as http://localhost:11434/v1." },
+        "dayone.server.model": { "type": "string", "default": "", "scope": "application", "description": "Name of the model on that server." },
+        "dayone.server.contextTokens": { "type": "number", "default": 32000, "minimum": 8000, "scope": "application", "description": "How many tokens that model can read at once." }
+      }
+    },
     "menus": {
-      "editor/context": [{ "command": "dayone.explain", "group": "navigation@9", "when": "resourceScheme == file" }]
+      "editor/context": [
+        { "command": "dayone.explain", "group": "navigation@9", "when": "resourceScheme == file" },
+        { "command": "dayone.askTeam", "group": "navigation@10", "when": "resourceScheme == file" }
+      ]
     }
   },
   "scripts": {

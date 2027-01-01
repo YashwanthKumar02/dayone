@@ -1,0 +1,6 @@
+{
+  "name": "day-one",
+  "description": "Day One: understand a codebase you just joined.",
+  "owner": { "name": "Yashwanth Kumar Chavva" },
+  "plugins": [{ "name": "day-one", "source": "./", "description": "Skills that explain a codebase to someone new to it." }]
+}

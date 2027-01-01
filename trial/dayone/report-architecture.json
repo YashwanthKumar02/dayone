@@ -1,0 +1,464 @@
+{
+ "made": 1798777651312,
+ "report": {
+  "headline": "DropLine is a serverless checkout for one limited product drop. A React app calls seven route Lambdas behind API Gateway. Three background Lambdas (admitter, restock, fulfil) run on a schedule, the table's Stream and an SQS queue. Every guarantee rests on conditional writes and transactions in one DynamoDB table, mostly on a single `META` item for each drop.",
+  "nodes": [
+   {
+    "id": "web",
+    "label": "React web app",
+    "note": "Queue, reserve, checkout UI in browser"
+   },
+   {
+    "id": "apigw",
+    "label": "API Gateway HTTP API",
+    "note": "Routes, CORS, 200 rps throttle"
+   },
+   {
+    "id": "apifns",
+    "label": "Route Lambdas (7)",
+    "note": "Thin handlers calling domain modules"
+   },
+   {
+    "id": "ssm",
+    "label": "SSM token secret",
+    "note": "HMAC secret for session tokens"
+   },
+   {
+    "id": "table",
+    "label": "DynamoDB table",
+    "note": "All state: drop, tickets, holds, orders"
+   },
+   {
+    "id": "sched",
+    "label": "EventBridge schedule",
+    "note": "Fires admitter once a minute"
+   },
+   {
+    "id": "admitter",
+    "label": "Admitter Lambda",
+    "note": "Go live, admit batches, reclaim holds"
+   },
+   {
+    "id": "restock",
+    "label": "Restock Lambda",
+    "note": "TTL restock backstop, oversell detector"
+   },
+   {
+    "id": "sqs",
+    "label": "Fulfilment SQS queue",
+    "note": "Order messages for receipts"
+   },
+   {
+    "id": "fulfil",
+    "label": "Fulfil Lambda",
+    "note": "Sends receipt once, writes marker"
+   },
+   {
+    "id": "dlq",
+    "label": "Dead-letter queue",
+    "note": "Failed fulfilment or restock, alarmed"
+   },
+   {
+    "id": "cw",
+    "label": "CloudWatch alarms + SNS",
+    "note": "Oversell and DLQ alarms by email"
+   }
+  ],
+  "edges": [
+   {
+    "from": "web",
+    "to": "apigw",
+    "label": "HTTPS with Bearer token, Idempotency-Key"
+   },
+   {
+    "from": "apigw",
+    "to": "apifns",
+    "label": "one route per function"
+   },
+   {
+    "from": "apifns",
+    "to": "ssm",
+    "label": "GetParameter once per cold start"
+   },
+   {
+    "from": "apifns",
+    "to": "table",
+    "label": "Get, Query, TransactWrite"
+   },
+   {
+    "from": "apifns",
+    "to": "sqs",
+    "label": "checkout: orderId after commit"
+   },
+   {
+    "from": "sched",
+    "to": "admitter",
+    "label": "tick every minute"
+   },
+   {
+    "from": "admitter",
+    "to": "table",
+    "label": "status LIVE, admittedUpTo, reclaim holds"
+   },
+   {
+    "from": "table",
+    "to": "restock",
+    "label": "Stream: TTL removes, META changes"
+   },
+   {
+    "from": "restock",
+    "to": "table",
+    "label": "RESTOCK marker plus remaining+1"
+   },
+   {
+    "from": "restock",
+    "to": "dlq",
+    "label": "records that failed for good"
+   },
+   {
+    "from": "restock",
+    "to": "cw",
+    "label": "Oversell metric (EMF)"
+   },
+   {
+    "from": "sqs",
+    "to": "fulfil",
+    "label": "batches of 10 messages"
+   },
+   {
+    "from": "fulfil",
+    "to": "table",
+    "label": "read/write RECEIPT marker"
+   },
+   {
+    "from": "sqs",
+    "to": "dlq",
+    "label": "after 3 failed receives"
+   },
+   {
+    "from": "dlq",
+    "to": "cw",
+    "label": "messages visible triggers alarm"
+   }
+  ],
+  "items": [
+   {
+    "title": "The DynamoDB table and its META item are the centre of everything",
+    "text": "All the state lives in one on-demand table with `PK`/`SK` keys, one GSI, TTL on `expiresAt`, and a Stream. Each drop has one `DROP#<id>`/`META` item holding `remaining`, `status`, `nextTicket` and `admittedUpTo`. Joining, reserving, admitting and restocking all write this one item. So it is the real coordination point between parts that never call each other directly. The docs name it as a known hot partition.",
+    "basis": "code",
+    "points": [
+     {
+      "label": "Owns",
+      "text": "Stock count, drop status, the ticket counter and the admission line (META). Also tickets, holds (RES), orders, idempotency records, RESTOCK and RECEIPT markers."
+     },
+     {
+      "label": "Depends on",
+      "text": "Nothing inside the project. If it is down, every route and every worker fails."
+     },
+     {
+      "label": "Change it when",
+      "text": "You add a new item type or access pattern. Update `api/src/keys.ts` and the access-pattern table in `docs/ARCHITECTURE.md`. You would also start here to shard stock across `META#0..N-1` at scale."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "infra/template.yaml",
+      "line": 79,
+      "quote": "AttributeName: expiresAt # the one TTL attribute a table may have; RES, IDEM and RESTOCK all use it"
+     },
+     {
+      "source": "docs/ARCHITECTURE.md",
+      "line": 61,
+      "quote": "| Drop | `DROP#<dropId>` | `META` | totalStock, remaining, status, startsAt, nextTicket, admittedUpTo, lastAdmitTick | – |"
+     },
+     {
+      "source": "infra/template.yaml",
+      "line": 76,
+      "quote": "StreamViewType: NEW_AND_OLD_IMAGES # restock needs the OldImage of TTL-deleted holds"
+     }
+    ]
+   },
+   {
+    "title": "Route Lambdas: thin handlers over domain modules",
+    "text": "`infra/template.yaml` deploys one Lambda per HTTP route. Each has only the IAM actions that route needs. The rule: a file in `api/src/handlers/` only authenticates (`requireUser`), reads path, header and body, and calls a domain module (`reserve.ts`, `checkout.ts`, `queue.ts`, `drops.ts`, `orders.ts`). The `route()` wrapper turns `AppError` into `{error:{code,message}}`. The rule is bent in two places. The domain modules import `AppError` from `http.ts`, so HTTP status codes are chosen inside the business logic. And `fulfil` keeps its logic in `handlers/fulfil.ts`, which is why `scripts/local-server.ts` imports from a handler file.",
+    "basis": "code",
+    "points": [
+     {
+      "label": "Owns",
+      "text": "Request parsing, authentication, the error envelope, and which DynamoDB actions each route may perform (via IAM)."
+     },
+     {
+      "label": "Depends on",
+      "text": "DynamoDB, the SSM parameter (on cold start), and SQS for checkout."
+     },
+     {
+      "label": "Change it when",
+      "text": "You add or change an endpoint. Touch the handler, the domain module, the function and IAM block in `template.yaml`, and the route list in `scripts/local-server.ts`."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/handlers/reserve.ts",
+      "line": 6,
+      "quote": "return json(201, await reserve(event.pathParameters!.id!, userId));"
+     },
+     {
+      "source": "api/src/http.ts",
+      "line": 14,
+      "quote": "// Every handler goes through this so errors always come out as {error: {code, message}} and are logged once."
+     },
+     {
+      "source": "infra/template.yaml",
+      "line": 116,
+      "quote": "# ---------- API functions (one per route: each gets only the permissions it needs) ----------"
+     },
+     {
+      "source": "api/scripts/local-server.ts",
+      "line": 12,
+      "quote": "import { fulfil } from '../src/handlers/fulfil';"
+     }
+    ]
+   },
+   {
+    "title": "Main path: reserve, then checkout",
+    "text": "`POST /drops/{id}/reserve` reads the user's ticket with a strong read. It then runs one `TransactWriteItems`: decrement META only if `remaining > 0`, the drop is LIVE and `admittedUpTo >= ticketNo`, and put a HELD RES item only if none exists. `POST /checkout` first looks for a saved IDEM response, then checks the hold, then charges the mock payment gateway. It commits RES→CONFIRMED, the ORDER and the IDEM record in one transaction, and finally sends the orderId to SQS. The path crosses browser → API Gateway → Lambda → DynamoDB → payment provider → DynamoDB → SQS.",
+    "basis": "code",
+    "points": [
+     {
+      "label": "Owns",
+      "text": "The never-oversell rule (`reserve.ts`) and the safe-to-retry rule (`checkout.ts`, via `requestHash` and the IDEM record)."
+     },
+     {
+      "label": "Depends on",
+      "text": "DynamoDB for every step and the `PaymentGateway`. An SQS failure only loses the receipt; the order still stands."
+     },
+     {
+      "label": "Change it when",
+      "text": "Hold length (`HOLD_SECONDS`), pricing, payment integration, or error mapping (`reserveError`, `checkoutError`) changes."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/reserve.ts",
+      "line": 35,
+      "quote": "ConditionExpression: 'remaining > :zero AND #status = :live AND admittedUpTo >= :ticketNo',"
+     },
+     {
+      "source": "api/src/checkout.ts",
+      "line": 92,
+      "quote": "// Pre-check before charging, so an expired or missing hold never touches the payment provider."
+     },
+     {
+      "source": "api/src/checkout.ts",
+      "line": 169,
+      "quote": "// shortcut: dual write. If this send fails the order stands but gets no receipt (logged, not retried)."
+     }
+    ]
+   },
+   {
+    "title": "Admitter: the scheduled worker that moves the line",
+    "text": "EventBridge calls the admitter once a minute. Each call runs six ticks, 10 s apart. A tick flips SCHEDULED→LIVE once `startsAt` has passed. It adds `BATCH_SIZE` to `admittedUpTo` only if `lastAdmitTick < floor(now/10)`, so overlapping calls cannot admit the same batch twice. Then it sweeps expired HELD reservations back into stock. It serves exactly one drop, named by the `DropId` stack parameter.",
+    "basis": "code",
+    "points": [
+     {
+      "label": "Owns",
+      "text": "When a drop goes live, how fast the line moves, and the main path for returning expired holds to stock."
+     },
+     {
+      "label": "Depends on",
+      "text": "The EventBridge schedule and DynamoDB. If it stops, nobody new is admitted and expired stock comes back only through TTL, which can lag by ~48 h."
+     },
+     {
+      "label": "Change it when",
+      "text": "You change the admission rate or batch logic, or you support several live drops at once."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/handlers/admitter.ts",
+      "line": 5,
+      "quote": "// shortcut: one drop at a time, named by DROP_ID. Upgrade: keep an item listing live drops and tick each one."
+     },
+     {
+      "source": "api/src/admitter.ts",
+      "line": 48,
+      "quote": "ConditionExpression: '#status = :live AND (attribute_not_exists(lastAdmitTick) OR lastAdmitTick < :window)',"
+     },
+     {
+      "source": "infra/template.yaml",
+      "line": 250,
+      "quote": "Timeout: 70 # 6 ticks, 10 s apart, plus slack; fired once a minute (EventBridge's minimum)"
+     }
+    ]
+   },
+   {
+    "title": "Restock Lambda: the Stream backstop and the oversell detector",
+    "text": "This Lambda reads the table's Stream. A filter passes only TTL deletes and META changes. When TTL removes a still-HELD reservation, it writes a `RESTOCK#` marker and adds one to `remaining` in one transaction, so a duplicate delivery does nothing. Reclaims by our own code are ignored, because only TTL deletes carry the DynamoDB service identity. That prevents double counting. It also emits an `Oversell` metric whenever META shows `remaining < 0`. A CloudWatch alarm watches that metric and must never fire.",
+    "basis": "code",
+    "points": [
+     {
+      "label": "Owns",
+      "text": "Restocking after TTL deletes, and the independent oversell check."
+     },
+     {
+      "label": "Depends on",
+      "text": "DynamoDB Streams and the table. Records that keep failing go to the DLQ after 10 retries."
+     },
+     {
+      "label": "Change it when",
+      "text": "Expiry semantics or TTL attributes change, or you add a new invariant to watch on META."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/handlers/restock.ts",
+      "line": 18,
+      "quote": "// Only TTL deletes carry this identity. Our own deletes (reclaim) already restocked in their transaction."
+     },
+     {
+      "source": "api/src/expiry.ts",
+      "line": 15,
+      "quote": "// A given hold is deleted either by us or by TTL, never both, so the two paths can't double-count each other."
+     },
+     {
+      "source": "infra/template.yaml",
+      "line": 297,
+      "quote": "- Pattern: '{\"eventName\": [\"REMOVE\"], \"userIdentity\": {\"type\": [\"Service\"]}}'"
+     }
+    ]
+   },
+   {
+    "title": "Fulfilment: SQS queue, Fulfil Lambda and the DLQ",
+    "text": "After checkout commits, it sends `{orderId, userId, dropId}` to the fulfilment queue. The Fulfil Lambda checks for a `RECEIPT#` marker, 'sends' the receipt (today that is only a log line), then writes the marker. So delivery is at-least-once: a crash between sending and marking gives a duplicate receipt rather than none. Only failed messages are retried. After 3 receives a message goes to the DLQ, which is alarmed.",
+    "basis": "code",
+    "points": [
+     {
+      "label": "Owns",
+      "text": "Receipt delivery and its deduplication."
+     },
+     {
+      "label": "Depends on",
+      "text": "SQS and DynamoDB. If the queue is down at checkout, orders still succeed but get no receipt, and the failure is only logged."
+     },
+     {
+      "label": "Change it when",
+      "text": "You connect a real email or receipt provider, or move to the outbox pattern (fulfil from Stream ORDER inserts)."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/handlers/fulfil.ts",
+      "line": 7,
+      "quote": "// Check, send, then mark: a crash between send and mark sends a duplicate receipt rather than none, which is"
+     },
+     {
+      "source": "infra/template.yaml",
+      "line": 317,
+      "quote": "FunctionResponseTypes: [ReportBatchItemFailures] # only failed messages are retried, then go to the DLQ"
+     },
+     {
+      "source": "docs/ARCHITECTURE.md",
+      "line": 138,
+      "quote": "| SQS send after the commit is a dual write. | If it fails the order stands; only the receipt is lost, and it's logged. | Outbox: fulfil from the Stream's ORDER inserts (EventBridge Pipes), no second write. |"
+     }
+    ]
+   },
+   {
+    "title": "Sessions: anonymous HMAC tokens, secret in SSM",
+    "text": "`POST /session` creates a random userId and signs `<userId>.<exp>` with HMAC-SHA256. There is no JWT library and no user store. Every other route verifies the token in `requireUser`. The secret comes from an SSM SecureString once per cold start. Locally it comes from `TOKEN_SECRET`. The parameter is created by hand, because CloudFormation can't create SecureStrings.",
+    "basis": "code",
+    "points": [
+     {
+      "label": "Owns",
+      "text": "User identity. The token is the only proof of which userId a request acts as."
+     },
+     {
+      "label": "Depends on",
+      "text": "SSM Parameter Store. If the parameter is missing, cold starts fail with 'token secret missing in SSM'."
+     },
+     {
+      "label": "Change it when",
+      "text": "You add real accounts or change token lifetime (`TOKEN_TTL_SECONDS`, 24 h)."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/token.ts",
+      "line": 8,
+      "quote": "// Token = \"<userId>.<expEpochSecs>.<hmac>\". No JWT library: we sign one claim, and a 10-line HMAC is easy to explain."
+     },
+     {
+      "source": "api/src/handlers/session.ts",
+      "line": 5,
+      "quote": "// Anonymous users: the id is random and the token proves we issued it, so nobody can act as another userId."
+     },
+     {
+      "source": "infra/template.yaml",
+      "line": 20,
+      "quote": "Description: SSM SecureString holding the HMAC secret. Created by hand (CloudFormation can't create SecureStrings)."
+     }
+    ]
+   },
+   {
+    "title": "Web app and the local stand-in server",
+    "text": "The React/Vite app keeps its token in localStorage and polls queue position every 2 s, backing off on 429. It reuses one idempotency key per checkout click on every retry. The stack deploys no hosting for it: it runs on Vite, either against the deployed API (`VITE_API_URL`) or against `api/scripts/local-server.ts`. That script stands in for API Gateway, EventBridge and SQS. It calls the real handlers, runs `tick` every 10 s, and patches `sqs.send` to call `fulfil` directly.",
+    "basis": "code",
+    "points": [
+     {
+      "label": "Owns",
+      "text": "Client-side retry rules, session reuse across tabs, and the UI flow."
+     },
+     {
+      "label": "Depends on",
+      "text": "The API, whose CORS allows only `AllowedOrigin` (default `http://localhost:5173`). Locally it also needs DynamoDB Local in Docker."
+     },
+     {
+      "label": "Change it when",
+      "text": "UI or retry behaviour changes. Change `local-server.ts` whenever you add a route or an async path, because it must mirror `template.yaml` by hand."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "web/src/api.ts",
+      "line": 74,
+      "quote": " * One idempotency key per checkout attempt (per click), reused on every retry of that attempt. However many times"
+     },
+     {
+      "source": "api/scripts/local-server.ts",
+      "line": 1,
+      "quote": "// Local stand-in for API Gateway + EventBridge + SQS, so the React app can run against the real handlers."
+     },
+     {
+      "source": "docs/DEPLOY.md",
+      "line": 141,
+      "quote": "To use the React app against it: `VITE_API_URL=$API npm run dev -w web` (CORS allows `http://localhost:5173`)."
+     }
+    ]
+   }
+  ],
+  "questions": [
+   {
+    "text": "Is a real payment provider planned? Its `refund` and charge deduplication are what checkout relies on after a failed commit or a 503, but only `mockPayments` exists today.",
+    "path": "api/src/payments.ts"
+   },
+   {
+    "text": "Should the web app be hosted anywhere? The stack deploys no hosting, and CORS allows a single origin that defaults to localhost.",
+    "path": "infra/template.yaml"
+   },
+   {
+    "text": "Should domain modules keep throwing `AppError` with HTTP status codes, or should they return domain errors that the handlers map? And should `fulfil` logic move out of `handlers/` like the other modules?",
+    "path": "api/src/http.ts"
+   },
+   {
+    "text": "`local-server.ts` copies the route table and patches `sqs.send` by hand. Who keeps it in step with `template.yaml` when routes or workers change?",
+    "path": "api/scripts/local-server.ts"
+   },
+   {
+    "text": "The README links `docs/INTERVIEW.md`, but that file is not in the repo. Was it removed on purpose, or is it missing?",
+    "path": "README.md"
+   }
+  ]
+ },
+ "reviews": {},
+ "kept": []
+}

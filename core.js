@@ -133,11 +133,12 @@ function outline(flow) {
 
 /** The line (1-based) an anchor is on now, nearest to where it used to be, or 0 if that code is gone. */
 function findAnchor(text, anchor, was) {
-  const wanted = anchor.trim().split(/\r?\n/)[0].trim()
+  const plain = s => s.replace(/\s+/g, '') // a reformatted line is still the same line
+  const wanted = plain(anchor.trim().split(/\r?\n/)[0])
   if (!wanted) return 0
   let best = 0
   text.split(/\r?\n/).forEach((line, i) => {
-    if (line.includes(wanted) && (!best || Math.abs(i + 1 - was) < Math.abs(best - was))) best = i + 1
+    if (plain(line).includes(wanted) && (!best || Math.abs(i + 1 - was) < Math.abs(best - was))) best = i + 1
   })
   return best
 }
@@ -155,7 +156,15 @@ function findClaude() {
   }
 }
 
-const SECRETS = ['.env', '.env.local', '.env.development', '.env.production', '*.pem', '*.key'].map(n => `Read(**/${n})`).join(',')
+const SECRETS = ['.env*', '*.pem', '*.key'].map(n => `Read(**/${n})`).join(',')
+
+/** What is wrong with `value` for `schema`, or '' when it fits. */
+function mismatch(schema, value, at = 'the answer') {
+  if (schema.enum) return schema.enum.includes(value) ? '' : `${at} must be one of ${schema.enum.join(', ')}`
+  if (schema.type === 'array') return Array.isArray(value) ? value.reduce((bad, v, i) => bad || mismatch(schema.items, v, `${at}[${i}]`), '') : `${at} must be a list`
+  if (schema.type === 'object') return value && typeof value === 'object' ? Object.entries(schema.properties).reduce((bad, [k, s]) => bad || mismatch(s, value[k], `${at}.${k}`), '') : `${at} must be an object`
+  return (schema.type === 'integer' ? Number.isInteger(value) : typeof value === schema.type) ? '' : `${at} must be a ${schema.type}`
+}
 
 const isSecret = file => /(^|[\\/])\.env[^\\/]*$|\.(pem|key)$/i.test(file)
 
@@ -163,7 +172,7 @@ const isSecret = file => /(^|[\\/])\.env[^\\/]*$|\.(pem|key)$/i.test(file)
  *  Yields {tool, target} and {text}, then {result, session} or {error}. */
 async function* runClaude(root, prompt, extra, { signal, tools = 'Read,Grep,Glob', exe = findClaude() } = {}) {
   if (!exe) {
-    yield { error: 'Claude Code is not installed. Get it from claude.com/claude-code, run `claude` once in a terminal to sign in, then try again.' }
+    yield { error: 'Claude Code is not installed. Get it from claude.com/claude-code, run `claude` once in a terminal to sign in, then try again. Or use another AI with the command “Day One: Choose the AI”.' }
     return
   }
   const child = spawn(exe, ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
@@ -203,4 +212,4 @@ async function* runClaude(root, prompt, extra, { signal, tools = 'Read,Grep,Glob
   }
 }
 
-module.exports = { GUIDE_SCHEMA, GUIDE_PROMPT, ASK_RULES, linePrompt, parseLine, tree, findAnchor, isSecret, runClaude }
+module.exports = { STR, INT, list, obj, GUIDE_SCHEMA, GUIDE_PROMPT, ASK_RULES, linePrompt, parseLine, tree, findAnchor, isSecret, mismatch, runClaude }

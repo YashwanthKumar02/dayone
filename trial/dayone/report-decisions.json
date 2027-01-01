@@ -1,0 +1,389 @@
+{
+ "made": 1798777646035,
+ "report": {
+  "headline": "DropLine is a serverless limited-release checkout. Nearly every big decision puts correctness into DynamoDB conditional writes and transactions rather than into application timing. Most reasons are unusually well written down in `docs/ARCHITECTURE.md` and in code comments, and the known shortcuts are tagged `shortcut:` in the code. The main open trade-offs are the single hot `META` item and the SQS dual write after checkout.",
+  "nodes": [],
+  "edges": [],
+  "items": [
+   {
+    "title": "Stock decrement and reservation are one DynamoDB transaction, not two writes",
+    "text": "`reserve()` sends one `TransactWriteCommand`. It decrements `remaining` on the drop's `META` item, with the condition `remaining > 0`, live status and admission. In the same transaction it puts the `RES#` item, but only if none exists. Cancellation reasons come back with `ALL_OLD`, so one failed transaction can be mapped to SOLD_OUT, NOT_ADMITTED, DROP_NOT_LIVE or ALREADY_RESERVED. `TransactionConflict` is retried up to 5 times with jittered backoff, then the caller gets a 503.",
+    "basis": "documented",
+    "points": [
+     {
+      "label": "Why",
+      "text": "Two items must change together. If the reservation put failed after a successful decrement, that unit would be lost for good. A single conditional update can guard only one item."
+     },
+     {
+      "label": "Instead of",
+      "text": "A single conditional `UpdateItem` on stock followed by a separate put, or a lock or counter service. The docs name the single-update option and reject it."
+     },
+     {
+      "label": "The price",
+      "text": "Transactions cost twice the write units. Concurrent reserves on the same `META` item cancel each other with `TransactionConflict`, which DynamoDB Local never raises. So the retry path is tested only with a faked error and against real AWS."
+     },
+     {
+      "label": "Revisit when",
+      "text": "Contention on `META` causes many 503s. Then stock would need sharding (see the hot-partition item)."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/reserve.ts",
+      "line": 25,
+      "quote": "      // One transaction, because two items must change together: if the RES put fails, the decrement must not"
+     },
+     {
+      "source": "api/src/reserve.ts",
+      "line": 35,
+      "quote": "              ConditionExpression: 'remaining > :zero AND #status = :live AND admittedUpTo >= :ticketNo',"
+     },
+     {
+      "source": "docs/ARCHITECTURE.md",
+      "line": 111,
+      "quote": "same item with `TransactionConflict`; reserve retries those with jittered backoff (5 attempts, then 503)."
+     }
+    ]
+   },
+   {
+    "title": "All drop state lives on one `META` item in a single on-demand table",
+    "text": "The table is single-table and on-demand. Stock, the ticket counter, `admittedUpTo` and `lastAdmitTick` all sit on one `DROP#<id>`/`META` item, so every join, reserve, admit and restock writes that same item. The team lists this as a known limit that is fine at 500 units and a 200 rps API cap.",
+    "basis": "documented",
+    "points": [
+     {
+      "label": "Why",
+      "text": "It keeps every guarantee a condition on one item, and the expected load is 500 units behind a 200 rps throttle. On-demand billing was chosen for \"$0 when idle, no capacity to manage\"."
+     },
+     {
+      "label": "Instead of",
+      "text": "Write sharding: N counter items (`META#0..N-1`), with the ticket counter replaced by a timestamp plus a tiebreak. This is written down as the path for larger scale."
+     },
+     {
+      "label": "The price",
+      "text": "One partition takes about 1,000 WCU/s, and contended transactions conflict. Throughput for one drop has a hard ceiling."
+     },
+     {
+      "label": "Revisit when",
+      "text": "Drops grow well beyond hundreds of units, or the API throttle is raised far above 200 rps."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "docs/ARCHITECTURE.md",
+      "line": 137,
+      "quote": "| **Hot partition on META.** Every join, reserve, admit and restock writes one item; one partition takes ~1,000 WCU/s, and contended transactions conflict. | 500 units, 200 rps API cap. | Write sharding: split stock into N counter items (`META#0..N-1`), reserve picks a random shard with stock; the ticket counter can be replaced by a timestamp + tiebreak. |"
+     },
+     {
+      "source": "infra/template.yaml",
+      "line": 60,
+      "quote": "      BillingMode: PAY_PER_REQUEST # on-demand: $0 when idle, no capacity to manage"
+     }
+    ]
+   },
+   {
+    "title": "Idempotency records are written in the order's transaction and store the exact response string",
+    "text": "Checkout needs an `Idempotency-Key`. The `IDEM#<key>` record is put with `attribute_not_exists` in the same transaction that confirms the hold and writes the order. Of many concurrent retries, one commits and the rest re-read the saved response. The response is stored as the exact JSON string, and the request hash includes `userId`.",
+    "basis": "documented",
+    "points": [
+     {
+      "label": "Why",
+      "text": "A record written outside the transaction could let a retry create a second order. It is stored as a string because DynamoDB maps don't keep key order, so replays must return the same bytes. `userId` is in the hash so that a stolen key gives 422, never someone else's order."
+     },
+     {
+      "label": "Instead of",
+      "text": "A separate idempotency store or middleware, or a cache such as Redis. The project does not discuss these alternatives."
+     },
+     {
+      "label": "The price",
+      "text": "The body is hashed as raw bytes, so a retry that re-serialises the JSON differently is treated as key reuse (422). Records last 24 h and share the one TTL attribute."
+     },
+     {
+      "label": "Revisit when",
+      "text": "Clients retry for longer than 24 h, or send bodies that are equal in meaning but not byte-for-byte."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/checkout.ts",
+      "line": 44,
+      "quote": "// body is the exact JSON string sent the first time. Stored as a string, not a map, because DynamoDB maps don't"
+     },
+     {
+      "source": "api/src/checkout.ts",
+      "line": 21,
+      "quote": "// userId is in the hash, so a key replayed by a different user is a mismatch (422), never someone else's order."
+     },
+     {
+      "source": "api/src/checkout.ts",
+      "line": 15,
+      "quote": "// 24 h: comfortably longer than any client's retry window (the hold itself only lasts 5 min), short enough"
+     }
+    ]
+   },
+   {
+    "title": "Expired holds are reclaimed by the app, with TTL and Streams only as a backstop",
+    "text": "Expiry is decided from `expiresAt <= now`, never from whether the item still exists. `reclaim()` deletes that exact hold with a condition and adds 1 to `remaining` in one transaction. The admitter runs it every tick, and so does a user who reserves again. When TTL deletes a still-HELD item, the Stream consumer restocks it and writes a `RESTOCK#` marker so that duplicate deliveries do nothing. It ignores deletes that don't carry the TTL service identity.",
+    "basis": "documented",
+    "points": [
+     {
+      "label": "Why",
+      "text": "TTL deletion can lag about 48 h, far longer than a 5-minute hold. Matching the exact `expiresAt` means only the hold that was read is removed. The marker lasts 2 days so it outlives the Stream's 24 h retention."
+     },
+     {
+      "label": "Instead of",
+      "text": "Relying on TTL alone, or on a scheduled scan alone. TTL alone is rejected because of its lag."
+     },
+     {
+      "label": "The price",
+      "text": "There are two restock paths to reason about, plus marker items and a Stream consumer with a DLQ. The sweep reads every `RES#` item of a drop and filters them afterwards (tagged `shortcut:`)."
+     },
+     {
+      "label": "Revisit when",
+      "text": "Drops hold many thousands of reservations. Then use the sparse `HELD#<dropId>` GSI the comments suggest."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/expiry.ts",
+      "line": 13,
+      "quote": "// - restockAfterTtl(): TTL got there first (TTL can lag ~48 h, so it's the backstop, not the main path). The item is"
+     },
+     {
+      "source": "api/src/expiry.ts",
+      "line": 7,
+      "quote": "// Long enough to outlive the stream's 24 h retention, so no duplicate delivery can arrive after the marker is gone."
+     },
+     {
+      "source": "api/src/handlers/restock.ts",
+      "line": 18,
+      "quote": "      // Only TTL deletes carry this identity. Our own deletes (reclaim) already restocked in their transaction."
+     },
+     {
+      "source": "api/src/expiry.ts",
+      "line": 57,
+      "quote": "    // shortcut: the filter runs after the read, so this reads every RES item of the drop (500 small items, ~13 RCU)."
+     }
+    ]
+   },
+   {
+    "title": "The line moves in 10-second batches from a once-a-minute Lambda that loops six times",
+    "text": "Tickets come from an atomic `ADD nextTicket 1`. An EventBridge rule fires the admitter each minute, and the admitter runs six ticks 10 s apart. Each tick raises `admittedUpTo` by `BatchSize` (default 100) only if `lastAdmitTick < floor(now/10)`. So overlapping runs can't admit twice, and retries are turned off.",
+    "basis": "documented",
+    "points": [
+     {
+      "label": "Why",
+      "text": "EventBridge cannot fire more often than once a minute. The conditional window number makes a duplicate or overlapping run harmless. A missed minute is simply replaced by the next one."
+     },
+     {
+      "label": "Instead of",
+      "text": "A Step Functions wait loop, a long-running worker, or letting users in as they arrive. None of these is discussed."
+     },
+     {
+      "label": "The price",
+      "text": "The admitter handles only one drop, named by the `DropId` stack parameter, so each new drop needs a redeploy (see RESULTS.md). The batch size of 100 and the 10 s window were never explained."
+     },
+     {
+      "label": "Revisit when",
+      "text": "More than one drop must be live at once. The comments suggest an item that lists live drops."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/handlers/admitter.ts",
+      "line": 3,
+      "quote": "// EventBridge rules can't fire more often than once a minute, so each invocation runs several 10 s ticks."
+     },
+     {
+      "source": "api/src/admitter.ts",
+      "line": 48,
+      "quote": "    ConditionExpression: '#status = :live AND (attribute_not_exists(lastAdmitTick) OR lastAdmitTick < :window)',"
+     },
+     {
+      "source": "infra/template.yaml",
+      "line": 257,
+      "quote": "        MaximumRetryAttempts: 0 # a missed minute is replaced by the next one; retries would just pile up"
+     },
+     {
+      "source": "api/src/handlers/admitter.ts",
+      "line": 5,
+      "quote": "// shortcut: one drop at a time, named by DROP_ID. Upgrade: keep an item listing live drops and tick each one."
+     }
+    ]
+   },
+   {
+    "title": "Fulfilment is sent to SQS after the commit (a dual write), not through an outbox",
+    "text": "When the checkout transaction commits, the handler calls `SendMessage` to the fulfilment queue. If that call fails, the order still stands. The failure is logged, and the receipt is never sent. The receipt consumer is idempotent through a `RECEIPT#` marker, and messages go to a DLQ after 3 tries.",
+    "basis": "documented",
+    "points": [
+     {
+      "label": "Why",
+      "text": "It is simpler, and the only loss is a receipt, not an order or a charge. The code tags it `shortcut:`."
+     },
+     {
+      "label": "Instead of",
+      "text": "An outbox: drive fulfilment from the Stream's ORDER inserts through EventBridge Pipes. This is named as the upgrade, so it was considered."
+     },
+     {
+      "label": "The price",
+      "text": "A customer can pay and never get a receipt, and nothing retries it. Receipts are also at-least-once, so duplicates are possible."
+     },
+     {
+      "label": "Revisit when",
+      "text": "Fulfilment becomes more than a receipt, for example shipping, or lost messages become unacceptable."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/checkout.ts",
+      "line": 169,
+      "quote": "      // shortcut: dual write. If this send fails the order stands but gets no receipt (logged, not retried)."
+     },
+     {
+      "source": "docs/ARCHITECTURE.md",
+      "line": 138,
+      "quote": "| SQS send after the commit is a dual write. | If it fails the order stands; only the receipt is lost, and it's logged. | Outbox: fulfil from the Stream's ORDER inserts (EventBridge Pipes), no second write. |"
+     }
+    ]
+   },
+   {
+    "title": "Payment is charged before the order commits, and refunded if the commit is refused",
+    "text": "Checkout first pre-checks the hold with a strong read, so a missing or expired hold never reaches the payment provider. Then it charges with the idempotency key and commits the transaction. The commit checks `expiresAt > now` again. If the commit is refused, the charge is refunded. On a conflict that ends in 503 there is no refund, because the provider is trusted to dedupe the charge on the same key.",
+    "basis": "code",
+    "points": [
+     {
+      "label": "Why",
+      "text": "The comments explain the pre-check and the refund, but not why charging comes before the commit. Most likely reason (judgement): an order must never exist without a successful charge."
+     },
+     {
+      "label": "Instead of",
+      "text": "Authorise first and capture after the commit, or commit a PENDING order and then charge. Neither was discussed."
+     },
+     {
+      "label": "The price",
+      "text": "A hold can expire during the charge, and then the customer is charged and refunded. It also depends on the provider honouring the idempotency key. Payments are mocked, so this is untested against a real provider."
+     },
+     {
+      "label": "Revisit when",
+      "text": "A real payment provider is plugged in, especially one that supports authorise and capture."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/checkout.ts",
+      "line": 92,
+      "quote": "      // Pre-check before charging, so an expired or missing hold never touches the payment provider."
+     },
+     {
+      "source": "api/src/checkout.ts",
+      "line": 153,
+      "quote": "        // We charged but can't sell: the hold expired mid-checkout, or another key bought it first."
+     },
+     {
+      "source": "api/src/checkout.ts",
+      "line": 157,
+      "quote": "      // No refund on 503: the client retries with the same key, and the provider dedupes the charge on it."
+     }
+    ]
+   },
+   {
+    "title": "Anonymous users get a hand-written HMAC token, not a JWT or Cognito",
+    "text": "`POST /session` creates a random `userId` and signs `<userId>.<exp>` with HMAC-SHA256, using a secret read from SSM once per cold start. Verification uses `timingSafeEqual`. Tokens last 24 h.",
+    "basis": "documented",
+    "points": [
+     {
+      "label": "Why",
+      "text": "\"No JWT library: we sign one claim, and a 10-line HMAC is easy to explain.\" Random ids mean nobody can act as another user."
+     },
+     {
+      "label": "Instead of",
+      "text": "A JWT library, Cognito, or an API Gateway authorizer. Only the JWT library is mentioned, and it is rejected."
+     },
+     {
+      "label": "The price",
+      "text": "Anyone can mint unlimited identities, and so unlimited places in the line. Rotating the secret means a cold-start refresh, and there is no way to revoke a token."
+     },
+     {
+      "label": "Revisit when",
+      "text": "Real accounts, bot protection or \"one per customer\" limits are needed."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "api/src/token.ts",
+      "line": 8,
+      "quote": "// Token = \"<userId>.<expEpochSecs>.<hmac>\". No JWT library: we sign one claim, and a 10-line HMAC is easy to explain."
+     },
+     {
+      "source": "api/src/handlers/session.ts",
+      "line": 5,
+      "quote": "// Anonymous users: the id is random and the token proves we issued it, so nobody can act as another userId."
+     }
+    ]
+   },
+   {
+    "title": "One Lambda per route behind a 200 rps HTTP API throttle",
+    "text": "Each route has its own Lambda function with its own narrow IAM policy. Each also has an optional reserved concurrency (`ConcurrencyCap`, default 20, 0 to turn it off). The HTTP API throttles at 200 rps, with a burst of 200, to cap cost and protect the table.",
+    "basis": "documented",
+    "points": [
+     {
+      "label": "Why",
+      "text": "\"each gets only the permissions it needs\". The throttle \"caps cost and protects the table; clients see 429 and back off\"."
+     },
+     {
+      "label": "Instead of",
+      "text": "One Lambda that routes every request internally. The template doesn't discuss it."
+     },
+     {
+      "label": "The price",
+      "text": "Seven near-identical function blocks to maintain. Under the new-account limit of 10 concurrent Lambdas, the load test saw 25,465 throttles and a 77% error rate."
+     },
+     {
+      "label": "Revisit when",
+      "text": "The account concurrency quota is raised, or real traffic needs more than 200 rps."
+     }
+    ],
+    "evidence": [
+     {
+      "source": "infra/template.yaml",
+      "line": 116,
+      "quote": "  # ---------- API functions (one per route: each gets only the permissions it needs) ----------"
+     },
+     {
+      "source": "infra/template.yaml",
+      "line": 108,
+      "quote": "        ThrottlingRateLimit: 200 # caps cost and protects the table; clients see 429 and back off"
+     },
+     {
+      "source": "docs/RESULTS.md",
+      "line": 45,
+      "quote": "The account allows only 10 concurrent Lambda executions, so Lambda throttled 25,465 invocations (returned as 5xx),"
+     }
+    ]
+   }
+  ],
+  "questions": [
+   {
+    "text": "After the AWS load run, `docs/RESULTS.md` reports 117 HELD units and `remaining` 0, and says they come back \"through the TTL + Streams restock\". Was the admitter's reclaim sweep meant to return them within seconds? If so, did it run after the drop sold out?",
+    "path": "docs/RESULTS.md"
+   },
+   {
+    "text": "How were the 5-minute hold (`HOLD_SECONDS = 300`), the batch size of 100 and the 10 s admission window chosen? Are they product rules, or values picked for the demo?",
+    "path": "api/src/reserve.ts"
+   },
+   {
+    "text": "The README links to `docs/INTERVIEW.md`, but that file is not in the repository. Was it removed on purpose, or is it still to be written?",
+    "path": "README.md"
+   },
+   {
+    "text": "Anyone can call `POST /session` without limit and get a new identity and a new place in the line. Is bot or multi-identity abuse out of scope, or is there a plan for it?",
+    "path": "api/src/handlers/session.ts"
+   },
+   {
+    "text": "Checkout charges before it commits and relies on the provider deduping on the idempotency key. Does the intended real provider support that, or authorise-then-capture?",
+    "path": "api/src/checkout.ts"
+   }
+  ]
+ },
+ "reviews": {},
+ "kept": []
+}
