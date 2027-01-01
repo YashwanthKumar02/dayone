@@ -4,6 +4,8 @@
   "description": "Follow any project from its entry point through real use cases, and click a line to see when it runs and what it does.",
   "version": "0.1.0",
   "publisher": "yashwanthkumar02",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/YashwanthKumar02/dayone.git" },
   "engines": { "vscode": "^1.90.0" },
   "categories": ["Education", "AI", "Other"],
   "keywords": ["onboarding", "explain code", "code walkthrough", "call flow", "claude"],

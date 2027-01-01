@@ -13,8 +13,9 @@ Understand a project you just joined, in any language, without leaving VS Code.
 ## Start
 
 1. Install [Claude Code](https://claude.com/claude-code) and run `claude` once in a terminal to sign in.
-2. Open your project folder, click the Day One icon in the activity bar, and choose **Write the guide**. It takes several minutes.
-3. Click any line.
+2. Download the `.vsix` from the [latest release](https://github.com/YashwanthKumar02/dayone/releases/latest). In VS Code, open the Extensions view, then **...** > **Install from VSIX**.
+3. Open your project folder, click the Day One icon in the activity bar, and choose **Write the guide**. It takes several minutes.
+4. Click any line.
 
 ## Good to know
 
@@ -29,4 +30,4 @@ Understand a project you just joined, in any language, without leaving VS Code.
 
 Press F5 in VS Code to try changes. `npm test` runs the tests. To build the installable `.vsix`:
 
-    npx @vscode/vsce@3 package --no-dependencies --allow-missing-repository --skip-license
+    npx @vscode/vsce@3 package --no-dependencies
