@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Play the Kubernetes scheduler: Day One</title>
+<meta name="description" content="Send a pod through the real code of the Kubernetes scheduler, then break it and see what happens. In your browser, nothing to install.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Play the Kubernetes scheduler">
+<meta property="og:description" content="Send a pod through the real code, then break it and see what happens. Nothing to install.">
+<meta property="og:url" content="https://yashwanthkumar02.github.io/dayone/">
+<meta property="og:image" content="https://yashwanthkumar02.github.io/dayone/docs/social.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="media/icon.png">
+<style>
+/* The colours VS Code gives the same screen in the extension. */
+:root { color-scheme: light dark; --vscode-font-family: "Segoe UI", system-ui, sans-serif; --vscode-editor-font-family: Consolas, Menlo, monospace;
+  --vscode-foreground: #3b3b3b; --vscode-descriptionForeground: #616161; --vscode-editor-background: #fff; --vscode-widget-border: #d4d4d4; --vscode-errorForeground: #c72e0f; --vscode-focusBorder: #005fb8;
+  --vscode-list-hoverBackground: #f2f2f2; --vscode-button-background: #005fb8; --vscode-button-foreground: #fff; --vscode-button-hoverBackground: #0258a8; --vscode-button-secondaryBackground: #e5e5e5; --vscode-button-secondaryForeground: #3b3b3b;
+  --vscode-textCodeBlock-background: #f3f3f3; --vscode-textLink-foreground: #005fb8 }
+@media (prefers-color-scheme: dark) { :root { --vscode-foreground: #ccc; --vscode-descriptionForeground: #a5a5a5; --vscode-editor-background: #1f1f1f; --vscode-widget-border: #444; --vscode-errorForeground: #f88070; --vscode-focusBorder: #3794ff;
+  --vscode-list-hoverBackground: #2d2d2d; --vscode-button-background: #0078d4; --vscode-button-hoverBackground: #026ec1; --vscode-button-secondaryBackground: #3a3a3a; --vscode-button-secondaryForeground: #ddd;
+  --vscode-textCodeBlock-background: #2b2b2b; --vscode-textLink-foreground: #4daafc } }
+</style>
+<link rel="stylesheet" href="media/play.css">
+<style>
+body { background: var(--bg) }
+a { color: var(--vscode-textLink-foreground) }
+[data-act="task"] { display: none } /* needs the extension */
+#about { display: flex; flex-wrap: wrap; gap: 4px 20px; align-items: baseline; margin: 0 -24px 14px; padding: 0 24px 12px; border-bottom: 1px solid var(--line) } #about span { flex: 1 1 320px }
+#code { margin-top: 20px; min-width: 0 } #code pre { font-size: .9em; margin: 6px 0 } #code mark { display: block; width: max-content; min-width: 100%; background: var(--parcel); color: #1c2430 } #code i { font-style: normal; color: var(--soft); user-select: none } #code mark i { color: inherit }
+@media (min-width: 1100px) {
+  body { display: grid; grid-template: auto auto 1fr auto / minmax(0, 1fr) minmax(0, 440px); column-gap: 32px }
+  #about, header, footer { grid-column: 1 / -1 } #code { grid-column: 2; margin-top: 108px }
+  body:has(#code:empty) main { grid-column: 1 / -1 } #code:empty { display: none } /* the introduction has no code yet */
+}
+</style>
+</head>
+<body>
+<p>Loading the walkthrough…</p>
+<noscript><p>This walkthrough needs JavaScript.</p></noscript>
+<script>
+// Stands in for VS Code: play.js asks for a line of code, and it is shown beside the picture instead of in an editor.
+const text = s => String(s).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`)
+const INSTALL = 'https://marketplace.visualstudio.com/items?itemName=yashwanthkumar02.day-one'
+let demo
+function show({ path, line }) {
+  const c = demo.code[`${path}:${line}`], url = `https://github.com/${demo.repo}/blob/${demo.commit}/${path}#L${line}`
+  document.getElementById('code').innerHTML = `<a href="${text(url)}">${text(path)}:${line}</a>
+    <pre tabindex="0" aria-label="Code">${c.lines.map((s, i) => { const n = c.from + i, row = `<i>${String(n).padStart(4)}</i>  ${text(s.replaceAll('\t', '  '))}`; return n === line ? `<mark>${row}</mark>` : `${row}\n` }).join('')}</pre>
+    <p class="soft">Code from ${text(demo.repo)}, ${text(demo.licence)}. Day One is not connected to that project.</p>`
+}
+async function begin() {
+  try {
+    const r = await fetch('demo/kubernetes-scheduler.json')
+    if (!r.ok) throw Error(r.status)
+    demo = await r.json()
+  } catch { document.querySelector('p').textContent = 'The walkthrough could not be loaded. Reload the page to try again.'; return }
+  dispatchEvent(new MessageEvent('message', { data: demo }))
+  document.body.insertAdjacentHTML('afterbegin', `<div id="about"><span>An AI made this from the project’s code, with <b>Day One</b>, a free VS Code extension.</span><a href="${INSTALL}">Make one for your project</a><a href="https://github.com/YashwanthKumar02/dayone">Star it on GitHub</a></div>`)
+  document.querySelector('main').insertAdjacentHTML('afterend', '<aside id="code" aria-label="The code for this step"></aside>')
+}
+const acquireVsCodeApi = () => ({ postMessage: m => { if (m.type === 'ready') begin(); else if (m.type === 'open') show(m) } })
+</script>
+<script src="media/play.js"></script>
+</body>
+</html>

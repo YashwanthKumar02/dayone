@@ -4,6 +4,8 @@ Joined a project today? Play it first: see in pictures why it exists, send an ex
 see what happens. Then look anything up with a code tour from the main file, line by line explanations and architecture
 diagrams, and finish a first task. In any language, without leaving VS Code.
 
+**[Play the Kubernetes scheduler in your browser](https://yashwanthkumar02.github.io/dayone/)**. Nothing to install.
+
 ![Play on the Kubernetes scheduler: pictures of why it exists, then a pod travels through the real code, and one part is broken to see what happens](docs/demo.gif)
 
 An AI can explain code, but a newcomer can't tell when it is wrong. So Day One shows where each claim comes from, keeps written

@@ -8,3 +8,6 @@ trial/**
 action.yml
 check.js
 docs/**
+demo/**
+index.html
+.nojekyll
