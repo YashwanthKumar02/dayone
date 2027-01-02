@@ -8,6 +8,9 @@ const git = require('./history')
 const ai = require('./ai')
 const job = require('./task')
 const rep = require('./report')
+const gd = require('./guide')
+const maps = require('./map')
+const { layout } = require('./scene')
 
 exports.activate = context => {
   // shortcut: only the first folder of a multi-root workspace is covered, add a folder picker if people need it
@@ -19,15 +22,15 @@ exports.activate = context => {
     isWholeLine: true, overviewRulerColor: '#d9b400',
     light: { backgroundColor: '#ffe66b' }, dark: { backgroundColor: '#6b5a10' },
   })
-  let saved = null, building = null, asking = null, session, notes = {}, reading = null, skills = [], past, lastQuestion = ''
+  let folder = context.workspaceState.get('folder', ''), saved = null, draft = null, project, building = null, asking = null, session, notes = {}, reading = null, skills = [], past, lastQuestion = ''
   context.subscriptions.push(marker, { dispose() { building?.abort(); asking?.abort(); reading?.abort(); busyTask?.stop.abort(); for (const r of running.values()) r.stop.abort() } })
 
   const send = (view, message) => views[view]?.webview.postMessage(message)
   const readFrom = async (dir, name, ok) => { try { const data = JSON.parse(await fs.readFile(path.join(dir, name), 'utf8')); return ok(data) ? data : null } catch { return null } }
   const readJson = async (name, ok) => await readFrom(shared, name, ok) ?? await readFrom(store, name, ok)
-  const isGuide = rep.fitsGuide
+  const isGuide = gd.fitsGuide, guideFile = () => gd.fileName(folder)
   // A shared file with a merge conflict in it still holds what people wrote, so it is never written over.
-  const broken = async name => existsSync(path.join(shared, name)) && !await readFrom(shared, name, name === 'guide.json' ? isGuide : rep.fitsSaved)
+  const broken = async name => existsSync(path.join(shared, name)) && !await readFrom(shared, name, name.startsWith('guide') ? isGuide : rep.fitsSaved)
     ? `\`.dayone/${name}\` can't be read, perhaps because of a merge conflict. Repair it or delete it first.` : ''
   const writeJson = async (name, data, dir = existsSync(shared) ? shared : store) => {
     const problem = dir === shared && await broken(name)
@@ -35,13 +38,28 @@ exports.activate = context => {
     await fs.mkdir(dir, { recursive: true }); await fs.writeFile(path.join(dir, name), JSON.stringify(data, null, dir === shared ? 1 : 0))
   }
   const history = () => past ??= git.readHistory(root)
-  const loaded = (async () => {
+  /** The guide for the chosen folder, or as much of a new one as has been written. */
+  async function load() {
     if (!store) return
-    saved = await readJson('guide.json', isGuide)
+    saved = await readJson(guideFile(), isGuide)
+    draft = await readFrom(store, `draft-${guideFile()}`, gd.fitsDraft)
     const old = await readFrom(store, 'lines.json', o => o?.notes)
-    if (old && old.made === saved?.made) notes = old.notes
-  })()
-  const ticks = () => context.workspaceState.get(`ticks:${saved?.made}`, [])
+    notes = old && old.made === current()?.made ? old.notes : {}
+  }
+  const current = () => saved ?? (draft?.done.includes('picture') ? draft : null)
+  const loaded = load()
+  /** The files, their imports and sizes: read once, and again when the window has been away from them. */
+  const files_ = () => project ??= (async () => { const files = await maps.readFiles(root); return { files, links: maps.readImports(root, files) } })()
+  async function guides() {
+    const found = new Map()
+    for (const dir of [store, shared]) {
+      let names = []
+      try { names = (await fs.readdir(dir)).filter(n => /^guide(-[\w-]+)?\.json$/.test(n)) } catch { continue }
+      for (const name of names) { const g = await readFrom(dir, name, isGuide); if (g && gd.fileName(g.folder ?? '') === name) found.set(g.folder ?? '', g) }
+    }
+    return found
+  }
+  const ticks = () => context.workspaceState.get(`ticks:${current()?.made}`, [])
 
   /* which AI */
   const setting = name => vscode.workspace.getConfiguration('dayone').get(name)
@@ -99,45 +117,170 @@ exports.activate = context => {
     }
     await set('ai', pick.ai)
   }
-  const sendGuide = error => send('guide', {
-    type: 'guide', ai: aiName(), stale: saved && staleIn('guide.json', saved), name: root && path.basename(root), building: !!building, error, made: saved?.made, guide: saved?.guide,
-    tree: saved && core.tree(saved.guide.flow), ticks: ticks(),
-  })
+  let doing = {}, size
+  const sendGuide = error => {
+    const g = current(), old = g ? gd.outdated(g.guide, rep.reader(root)) : []
+    send('guide', {
+      type: 'guide', ai: aiName(), name: root && path.basename(root), folder, size, error, building: !!building, kept: !!saved, updating: !!building?.update,
+      draft: draft && { from: draft.ai, stages: gd.STAGES.map(s => ({ id: s.id, name: s.name, done: draft.done.includes(s.id), doing: doing[s.id] })) },
+      old: Object.fromEntries(old.map(r => [r.key, r.state])),
+      made: g?.made, updated: g?.updated, guide: g?.guide, tree: g && core.tree(g.guide.flow), ticks: ticks(), played: context.workspaceState.get(`play:${g?.made}`),
+    })
+  }
 
-  /* the project guide */
-  async function build() {
+  const measure = async () => {
+    const at = folder, { files } = await files_(), { folders, ...total } = maps.measure(files.filter(f => maps.under(f.path, at)))
+    if (at === folder) { size = total; if (!current() && !building) sendGuide() }
+  }
+
+  /* the guide, for the whole project or one folder */
+  async function build({ again } = {}) {
     if (building || !root) return
-    const problem = await broken('guide.json')
-    if (problem) return sendGuide(problem)
-    if (building) return
-    building = new AbortController()
-    sendGuide()
-    let error
-    try {
-      for await (const e of run({ prompt: core.GUIDE_PROMPT, schema: core.GUIDE_SCHEMA }, building.signal)) {
-        if (e.tool) send('guide', { type: 'activity', text: e.tool === 'StructuredOutput' ? 'Writing the guide' : `${e.tool} ${e.target}` })
-        if (e.error) error = e.error
-        if ('result' in e) {
-          if (!e.result) { error = 'The AI finished without writing a guide. Try again.'; continue }
-          rep.dropWrongAnchors(e.result, rep.reader(root))
-          saved = { made: Date.now(), ai: aiName(), guide: e.result }
-          notes = {} // they name use cases of the old guide
-          await writeJson('guide.json', saved)
-        }
+    const mine = building = new AbortController(), name = guideFile(), problem = await broken(name)
+    let error = problem
+    if (!problem) try {
+      if (again || !draft) draft = gd.newDraft({ folder, ai: aiName() })
+      // A conversation belongs to one AI. What is already written can be carried on by any.
+      if (draft.ai !== aiName()) { draft.sessions = {}; draft.ai = aiName() }
+      let saving = Promise.resolve()
+      const work = draft, save = () => saving = saving.then(() => writeJson(`draft-${name}`, work, store)) // one at a time: the parts finish side by side
+      doing = {}
+      sendGuide()
+      await save()
+      error = await gd.writeGuide(work, run, {
+        read: file => rep.reader(root)(file), signal: mine.signal, outline: maps.outline((await files_()).files, folder),
+        parallel: aiName() === 'Claude' ? 4 : 1, // someone's own computer, or a small allowance, may not manage several at once
+        save: async () => { await save(); if (work.done.length !== work.shown) { work.shown = work.done.length; sendGuide() } },
+        at: (stage, text) => { doing[stage.id] = text; send('guide', { type: 'activity', id: stage.id, text }) },
+      })
+      // A small model may not manage Play, and the rest of the guide is worth having without it.
+      if (gd.STAGES.every(s => s.id === 'play' || work.done.includes(s.id))) {
+        saved = { made: work.made, ai: work.ai, ...(saved?.made === work.made && saved.updated && { updated: saved.updated }), ...(folder && { folder }), guide: work.guide }
+        await writeJson(name, saved)
+      }
+      if (work.done.length === gd.STAGES.length) {
+        draft = null
+        await fs.rm(path.join(store, `draft-${name}`), { force: true })
       }
     } catch (e) { error = e.message }
     building = null
     sendGuide(error)
+    sendPlay()
+  }
+  /** For a guide from before Play, or one where Play could not be written or repaired. */
+  function addPlay() {
+    if (building || !saved || saved.guide.play) return
+    draft ??= { ...gd.newDraft({ folder, ai: aiName() }), made: saved.made, done: gd.STAGES.map(s => s.id).filter(id => id !== 'play'), guide: structuredClone(saved.guide) }
+    return build()
+  }
+  async function update() {
+    if (building || !saved) return
+    const mine = building = new AbortController(), name = guideFile()
+    mine.update = true
+    let error = await broken(name)
+    if (!error) try {
+      sendGuide()
+      error = await gd.updateGuide(saved, run, { read: file => rep.reader(root)(file), signal: mine.signal, save: () => writeJson(name, saved), at: text => send('guide', { type: 'activity', id: 'update', text }) })
+      notes = {} // they were written from the old entries
+    } catch (e) { error = e.message }
+    building = null
+    sendGuide(error)
+    sendPlay()
+  }
+  async function dropDraft() {
+    if (building || !draft) return
+    if (await vscode.window.showWarningMessage(saved?.made === draft.made ? 'Throw away the unfinished walkthrough? The rest of the guide stays.' : `Throw away the ${draft.done.length} of ${gd.STAGES.length} parts written so far?`, { modal: true }, 'Throw away') !== 'Throw away' || building) return
+    await fs.rm(path.join(store, `draft-${guideFile()}`), { force: true })
+    draft = null
+    sendGuide()
+  }
+  async function choose(to) {
+    if (building) return void vscode.window.showInformationMessage('Day One: a guide is being written. Wait for it, or stop it first.')
+    folder = to
+    await context.workspaceState.update('folder', folder)
+    session = undefined
+    await load()
+    size = undefined
+    sendGuide()
+    sendPlay()
+    measure()
+  }
+  async function chooseFolder() {
+    if (!root) return
+    const pick = vscode.window.createQuickPick()
+    Object.assign(pick, { title: 'Which part will you work on?', placeholder: 'Type to find a folder', matchOnDescription: true, busy: true })
+    pick.onDidAccept(() => { const [x] = pick.selectedItems; pick.hide(); if (x?.to !== undefined) choose(x.to) })
+    pick.onDidHide(() => pick.dispose())
+    pick.show()
+    const [{ files }, h, have] = await Promise.all([files_(), history(), guides()]), m = maps.measure(files, h?.log)
+    const item = (to, detail) => ({ label: to || 'The whole project', to, description: detail }), line = f => `${maps.plural(f.files, 'file')}${f.commits ? `, ${maps.plural(f.commits, 'commit')}` : ''}`
+    const wanted = getTask()?.item.evidence[0]?.source, near = wanted && m.folders.filter(f => maps.under(wanted, f.path)).sort((a, b) => b.path.length - a.path.length)[0]
+    const title = label => ({ label, kind: vscode.QuickPickItemKind.Separator })
+    pick.items = [item('', line(m)), ...(near ? [title('Where your task is'), item(near.path, line(near))] : []),
+      ...(have.size ? [title('Guides you can read now'), ...[...have.keys()].filter(Boolean).sort().map(f => item(f, 'guide written'))] : []),
+      title(h ? 'Folders, most worked on first' : 'Folders, largest first'), ...m.folders.filter(f => !have.has(f.path)).slice(0, 3000).map(f => item(f.path, line(f)))]
+    pick.busy = false
+  }
+  const relative = uri => path.relative(root, uri.fsPath).replaceAll('\\', '/')
+
+  /* the map */
+  let mapAt = '', mapWalk, mapSvg = ''
+  async function drawMap() {
+    const panel = panels.map, at = mapAt
+    if (!project) panel?.webview.postMessage({ html: '<article><p>Reading the files and their imports. A very large project takes some seconds.</p></article>' })
+    const { files, links } = await files_(), h = await history(), g = current()?.guide
+    const isFile = files.some(f => f.path === mapAt), siblings = await maps.readSiblings(root, files, isFile ? mapAt.slice(0, Math.max(0, mapAt.lastIndexOf('/'))) : mapAt)
+    const view = maps.look({ files, links: [...await links, ...siblings], log: h?.log, guide: g }, mapAt, mapWalk)
+    if (at !== mapAt) return // another box was opened meanwhile
+    mapSvg = rep.diagram(view.nodes, view.edges)
+    panel?.webview.postMessage({ top: true, html: rep.mapHtml(path.basename(root), view, { cases: g?.use_cases.filter(u => u.steps.length).length ? g.use_cases.map(u => u.title) : [], walk: mapWalk, guided: (await guides()).has(mapAt) }) })
+  }
+  async function openMap(at = folder) {
+    if (!root) return
+    mapAt = at
+    if (panels.map) { panels.map.reveal(); return drawMap() }
+    reportPanel('map', 'Map', { ready: drawMap, svg: () => exportFile('map', 'svg', mapSvg), png: m => exportFile('map', 'png', Buffer.from(m.data, 'base64')),
+      go: m => openMap(m.path), walk: m => { mapWalk = m.index; return drawMap() },
+      guide: async () => { await choose(mapAt); vscode.commands.executeCommand('dayone.guide.focus') } })
+  }
+
+  /* Play */
+  function sendPlay() {
+    const g = current(), play = g?.guide.play
+    if (!panels.play) return
+    if (!play) return panels.play.dispose()
+    panels.play.webview.postMessage({ play, layout: layout(play), name: folder || path.basename(root), progress: context.workspaceState.get(`play:${g.made}`) })
+  }
+  async function openPlay() {
+    await loaded
+    if (!current()?.guide.play) { await vscode.commands.executeCommand('dayone.guide.focus'); return send('guide', { type: 'show', view: 'play' }) }
+    if (panels.play) return panels.play.reveal()
+    // The picture and the code side by side need the room. Both panels are one click away.
+    for (const side of ['closeSidebar', 'closeAuxiliaryBar']) vscode.commands.executeCommand(`workbench.action.${side}`)
+    reportPanel('play', 'Play', {
+      ready: sendPlay, task: async () => { await vscode.commands.executeCommand('dayone.guide.focus'); send('guide', { type: 'show', view: 'task' }); sendTask() },
+      progress: async m => { await context.workspaceState.update(`play:${current()?.made}`, m.progress); send('guide', { type: 'played', progress: m.progress }) },
+    }, 'play')
+  }
+  function reportPanel(id, title, does, page = 'report') {
+    const panel = panels[id] = vscode.window.createWebviewPanel('dayone.report', title, vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media] })
+    panel.onDidDispose(() => { delete panels[id] })
+    does = { open: m => open(m, panel.viewColumn === vscode.ViewColumn.One ? vscode.ViewColumn.Two : vscode.ViewColumn.One), go: m => openMap(m.path), ...does }
+    panel.webview.onDidReceiveMessage(m => does[m.type]?.(m))
+    panel.webview.html = pageFor(panel.webview, page)
   }
 
   /* jump to code */
+  let latest = 0
   async function open({ path: file, line, anchor }, viewColumn) {
+    const turn = ++latest
     const full = path.resolve(root, file)
     if (path.relative(root, full).startsWith('..') || path.isAbsolute(path.relative(root, full))) return
     let doc
     try { doc = await vscode.workspace.openTextDocument(full) } catch {
       return void vscode.window.showWarningMessage(`Day One: ${file} can't be opened. It may have been moved or deleted since the guide was written.`)
     }
+    if (turn !== latest) return // something else was opened meanwhile
     const at = !anchor ? Math.min(line, doc.lineCount) : core.findAnchor(doc.getText(), anchor, line)
     const editor = await vscode.window.showTextDocument(doc, { preserveFocus: true, viewColumn })
     if (!at) return void vscode.window.showWarningMessage(`Day One: this code in ${file} has changed since the guide was written.`)
@@ -156,9 +299,9 @@ exports.activate = context => {
     await loaded
     reading?.abort()
     const mine = reading = new AbortController()
-    const code = doc.lineAt(line - 1).text.trim(), text = doc.getText(), made = saved?.made
+    const code = doc.lineAt(line - 1).text.trim(), text = doc.getText(), made = current()?.made
     let state, origin, mentions, asked
-    const show = next => { state = next; if (!mine.signal.aborted) send('line', { type: 'line', file, line, code, titles: saved?.guide.use_cases.map(u => u.title) ?? [], origin, mentions, asked, ...state }) }
+    const show = next => { state = next; if (!mine.signal.aborted) send('line', { type: 'line', file, line, code, titles: current()?.guide.use_cases.map(u => u.title) ?? [], origin, mentions, asked, ...state }) }
     if (core.isSecret(file)) return show({ error: 'This file usually holds secrets, so it is not sent to an AI.' })
     if (!code) return show({ blank: true })
     // From git and the reports, so this part also works without an AI.
@@ -169,13 +312,13 @@ exports.activate = context => {
     let answer = ''
     try {
       // `quick`: this runs on every click, and the prompt already holds the file and the call tree.
-      for await (const e of run({ prompt: core.linePrompt(saved?.guide, file, text, line), quick: true }, mine.signal)) {
+      for await (const e of run({ prompt: core.linePrompt(current()?.guide, file, text, line), quick: true }, mine.signal)) {
         if (mine.signal.aborted) return // another line was clicked
         if (e.error) return show({ error: e.error })
         if (e.text) show({ note: core.parseLine(answer += e.text) })
         if (!('result' in e)) continue
         show({ done: true, note: core.parseLine(answer) })
-        if (made === saved?.made) {
+        if (made === current()?.made) {
           notes[key] = answer
           await writeJson('lines.json', { made, notes }, store)
         }
@@ -326,11 +469,12 @@ exports.activate = context => {
     await sendReports()
     if (made) await openReport(id)
   }
+  const inProject = p => { const rel = path.relative(root, path.resolve(root, p)); return !rel.startsWith('..') && !path.isAbsolute(rel) && existsSync(path.join(root, rel)) }
   async function html(id, live) {
     const s = await loadReport(id)
     if (!s) return
     const h = await history(), ask = file => h?.people > 1 ? git.whoKnows(h, file) : []
-    return rep.reportHtml(skills.find(k => k.id === id).title, s, { items: rep.checkItems(s.report.items, rep.reader(root), h?.log ?? []), ask, live })
+    return rep.reportHtml(skills.find(k => k.id === id).title, s, { items: rep.checkItems(s.report.items, rep.reader(root), h?.log ?? []), ask, live, exists: p => inProject(p) })
   }
   async function renderReport(id, item) {
     const body = await html(id, true), drawn = body?.includes('<figure>'), b = (what, label) => `<button class="ref" data-do="${what}">${label}</button>`
@@ -340,19 +484,14 @@ exports.activate = context => {
     const skill = skills.find(s => s.id === id)
     if (!skill) return
     if (panels[id]) { panels[id].reveal(); return renderReport(id, item) }
-    const panel = panels[id] = vscode.window.createWebviewPanel('dayone.report', skill.title, vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media] })
-    panel.onDidDispose(() => { delete panels[id] })
-    const does = {
+    reportPanel(id, skill.title, {
       ready: () => renderReport(id, item),
-      open: m => open(m, panel.viewColumn === vscode.ViewColumn.One ? vscode.ViewColumn.Two : vscode.ViewColumn.One),
       again: () => writeReport(id),
       pdf: () => exportPdf([id]),
       png: m => exportFile(id, 'png', Buffer.from(m.data, 'base64')),
       svg: async () => { const s = await loadReport(id); if (s) exportFile(id, 'svg', rep.diagram(s.report.nodes, s.report.edges)) },
       review: m => review(id, m),
-    }
-    panel.webview.onDidReceiveMessage(m => does[m.type]?.(m))
-    panel.webview.html = pageFor(panel.webview, 'report')
+    })
   }
   async function review(id, { key, verdict }) {
     const before = (await loadReport(id))?.reviews[key], made = (await loadReport(id))?.made
@@ -378,8 +517,8 @@ exports.activate = context => {
   }
   async function share() {
     await fs.mkdir(shared, { recursive: true })
-    for (const name of ['guide.json', ...skills.map(s => `report-${s.id}.json`)]) {
-      const data = await readFrom(store, name, name === 'guide.json' ? isGuide : rep.fitsSaved)
+    for (const name of [...[...(await guides()).keys()].map(gd.fileName), ...skills.map(s => `report-${s.id}.json`)]) {
+      const data = await readFrom(store, name, name.startsWith('guide') ? isGuide : rep.fitsSaved)
       if (data && !existsSync(path.join(shared, name))) await writeJson(name, data, shared)
     }
     for (const { dir, ...q } of await loadQuestions()) if (dir !== path.join(shared, 'questions')) await saveQuestion({ ...q, dir: path.join(shared, 'questions') })
@@ -422,7 +561,7 @@ exports.activate = context => {
     send('guide', { type: 'question', text: shown, first: !session })
     try {
       const known = job.answered(await loadQuestions()).map(a => `- ${a.about}: ${a.note}`).join('\n')
-      const system = core.ASK_RULES + (known ? `\n\nWhat the team has answered before. Use it, and say that it comes from the team:\n${known}` : '')
+      const system = core.ASK_RULES + (folder ? `\nThey work on the folder \`${folder}\`.` : '') + (known ? `\n\nWhat the team has answered before. Use it, and say that it comes from the team:\n${known}` : '')
       for await (const e of run({ prompt: question, system, session }, asking.signal)) {
         if (e.session) session = e.session
         send('guide', { type: 'answer', text: e.text, tool: e.tool && `${e.tool} ${e.target}`, error: e.error })
@@ -437,15 +576,17 @@ exports.activate = context => {
       await loaded
       if (root) await loadSkills()
       if (view !== 'guide') return
-      sendGuide(root && await broken('guide.json') || undefined)
+      sendGuide(root && await broken(guideFile()) || undefined)
       if (!root) return
+      measure()
       sendReports(); sendQuestions()
       past = undefined
       sendTask()
       const h = await history()
       send('guide', { type: 'history', history: h && { ...h, log: undefined, reasons: h.reasons.slice(0, 40) } })
     },
-    build, open,
+    build, addPlay, play: openPlay, update, dropDraft, chooseFolder, open, map: m => openMap(m.path),
+    again: () => build({ again: true }), halt1: () => building?.abort(),
     ask: m => ask(m.question),
     stop: () => asking?.abort(),
     report: m => openReport(m.id, m.item),
@@ -460,11 +601,11 @@ exports.activate = context => {
     file: m => openFile(m.file),
     handbook: () => exportPdf(skills.map(s => s.id)),
     walk: async m => { await vscode.commands.executeCommand('dayone.guide.focus'); send('guide', m) },
-    ticks: m => context.workspaceState.update(`ticks:${saved?.made}`, m.ticks),
+    ticks: m => context.workspaceState.update(`ticks:${current()?.made}`, m.ticks),
   }
   const media = vscode.Uri.joinPath(context.extensionUri, 'media')
   const pageFor = (webview, name) => {
-    const url = file => webview.asWebviewUri(vscode.Uri.joinPath(media, file)), file = name === 'report' ? 'report' : 'panel'
+    const url = file => webview.asWebviewUri(vscode.Uri.joinPath(media, file)), file = ['report', 'play'].includes(name) ? name : 'panel'
     return `<!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src ${webview.cspSource}; script-src ${webview.cspSource}">
         <link rel="stylesheet" href="${url(`${file}.css`)}"></head><body class="${name}"><script src="${url(`${file}.js`)}"></script></body></html>`
@@ -494,6 +635,10 @@ exports.activate = context => {
     vscode.commands.registerCommand('dayone.chooseAi', chooseAi),
     vscode.workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('dayone')) { session = undefined; sendGuide(); sendReports() } }), // a conversation belongs to one AI
     vscode.commands.registerCommand('dayone.askTeam', async () => { await vscode.commands.executeCommand('dayone.guide.focus'); send('guide', { type: 'show', view: 'ask' }); askTeam({ question: '' }) }),
+    vscode.commands.registerCommand('dayone.play', openPlay),
+    vscode.commands.registerCommand('dayone.map', uri => openMap(uri && root ? relative(uri) : undefined)),
+    vscode.commands.registerCommand('dayone.folder', async uri => { await vscode.commands.executeCommand('dayone.guide.focus'); return uri && root ? choose(relative(uri)) : chooseFolder() }),
+    vscode.window.onDidChangeWindowState(e => { if (e.focused) project = past = undefined }), // files may have changed meanwhile
     vscode.commands.registerCommand('dayone.build', async () => { await vscode.commands.executeCommand('dayone.guide.focus'); build() }),
     vscode.commands.registerCommand('dayone.explain', async () => {
       const editor = vscode.window.activeTextEditor

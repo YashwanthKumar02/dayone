@@ -1,0 +1,65 @@
+/* Yellow means "you are here", in the picture (the parcel) and in the code (the highlighted line). */
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+:root { --ink: var(--vscode-foreground); --soft: var(--vscode-descriptionForeground); --bg: var(--vscode-editor-background); --line: var(--vscode-widget-border, rgba(128, 128, 128, .35));
+  --parcel: #f2c230; --bad: var(--vscode-errorForeground); --move: cubic-bezier(.77, 0, .175, 1) }
+body { margin: 0; padding: 14px 24px 24px; font: 14px/1.5 var(--vscode-font-family); color: var(--ink); min-height: 100vh; display: flex; flex-direction: column }
+h1, h2, h3, p, dl, dd, ol, pre { margin: 0 }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left }
+:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px }
+header { display: flex; flex-wrap: wrap; gap: 4px 24px; align-items: baseline; justify-content: space-between }
+h1 { font-size: 1em; font-weight: 400; color: var(--soft) }
+nav { display: flex; gap: 16px } nav button { color: var(--soft); padding: 3px 0; border-bottom: 2px solid transparent } nav .done::after { content: ' ✓' } nav [aria-current] { color: var(--ink); border-color: var(--parcel) }
+main { width: 100%; max-width: 860px; margin: 12px auto 0; flex: 1 }
+#say { min-height: 92px } h2 { font-size: 1.55em; line-height: 1.3; font-weight: 600; text-wrap: balance } #say p { margin-top: 4px } .count { color: var(--soft) }
+.no { color: var(--bad) }
+
+#board { position: relative; margin: 4px auto 0; max-width: min(100%, 92vh) } svg { display: block; width: 100%; overflow: visible }
+text { paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; fill: var(--ink); font-size: 14.5px; font-weight: 600; text-anchor: middle } .note { font-size: 12px; font-weight: 400; fill: var(--soft) }
+.art path, .art circle { stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round }
+.b { fill: var(--bg) } .n { fill: none } .c { fill: var(--ink) }
+.a { fill: var(--tint) } .person { --tint: #6fb7a8 } .desk { --tint: #8aa4d6 } .worker { --tint: #e08f6b } .space { --tint: #b9a0d8 } .meter { --tint: #9cc069 } .file { --tint: #f2c230 } .shop { --tint: #8aa4d6 } .customer { --tint: #d98ba8 } .oncall { --tint: #9cc069 } .screen { --tint: #6fb7a8 } .database { --tint: #b9a0d8 } .queue { --tint: #e0a35c } .cloud { --tint: #a9c3dd } .clock { --tint: #d9c46a }
+.hit { fill: transparent; stroke: transparent; stroke-width: 2 }
+.can { cursor: pointer; outline: none } .can .hit { stroke: var(--soft); stroke-dasharray: 5 5 } .can:hover .hit, .can:focus-visible .hit { stroke: var(--vscode-focusBorder); stroke-dasharray: none; fill: var(--vscode-list-hoverBackground) }
+.place.no .hit { stroke: var(--bad); stroke-dasharray: none }
+.missing .art path { fill: none; stroke: var(--soft); stroke-dasharray: 4 5 } .missing .b { opacity: 0 }
+.cut { stroke: var(--bad); stroke-width: 6; stroke-linecap: round; fill: none; opacity: 0 } .down .cut { opacity: 1 } .down .art { opacity: .4 }
+.road { stroke: var(--soft); stroke-width: 3; stroke-dasharray: 1; stroke-dashoffset: 1; opacity: 0 } .road.on { stroke-dashoffset: 0; opacity: 1 }
+#parcel path { fill: var(--parcel); stroke: #1c2430; stroke-width: 2; stroke-linejoin: round } #parcel .tape { fill: #fff3b0; stroke-width: 1 }
+#tag { position: absolute; transform: translate(-50%, -100%); background: var(--parcel); color: #1c2430; border-radius: 3px; white-space: nowrap; padding: 3px 9px; visibility: hidden; pointer-events: none } #tag.pop { visibility: visible }
+
+#story { min-height: 250px; display: grid; align-items: center; margin-top: 8px } .more { font-size: 1.1em; max-width: 62ch } .soft { color: var(--soft) }
+.pic { width: 92px; height: 83px; flex: none } .figure { display: grid; justify-items: center; text-align: center; gap: 1px } .figure span { color: var(--soft) }
+.to { flex: 1; min-width: 14px; max-width: 70px; height: 3px; background: var(--soft); align-self: center; margin-bottom: 42px }
+.line { display: flex; justify-content: space-between; gap: 8px }
+.pile { display: flex; align-items: center; gap: 12px } .pile .to { margin-bottom: 42px } .pile.done { flex-wrap: wrap; justify-content: center } .pile.done ul { flex-basis: 100%; margin-left: 0 } .pile.done .to:last-of-type { display: none } .pile ul { flex: 4; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-left: 8px }
+ul { list-style: none; margin: 0; padding: 0 }
+.pile li { position: relative; border: 2px dashed var(--soft); border-radius: 4px; padding: 9px 10px; display: flex; gap: 9px; align-items: center; line-height: 1.25; min-height: 52px }
+.pile li svg, .gaps svg { width: 24px; flex: none; fill: none; stroke: var(--ink); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+.pile.done li { border: 2px solid var(--parcel) } .pile.done li span { text-decoration: line-through; text-decoration-color: var(--soft) } .pile em { position: absolute; right: 6px; top: -9px; background: var(--parcel); color: #1c2430; font-style: normal; font-size: .85em; padding: 0 5px; border-radius: 2px }
+.people { border-collapse: collapse; width: 100%; table-layout: fixed } .people tr:first-child td { width: 134px } .people th, .people td { text-align: left; padding: 8px 12px; vertical-align: middle; border-top: 1px solid var(--line) } .people tr:first-child > * { border: 0; padding-bottom: 4px }
+.people .figure { width: 110px } .people .pic { width: 62px; height: 56px } .people .with { border-left: 4px solid var(--parcel) }
+.bars { display: grid; gap: 22px } .bars div { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline } .bars b { font-size: 1.25em } .bars svg { flex-basis: 100%; height: 34px; margin-top: 4px } .bars rect { fill: var(--soft) } .bars .ours { fill: var(--parcel) }
+.gaps { display: grid; gap: 12px } .gaps svg { width: 34px; grid-row: span 2 } .gaps li { display: grid; grid-template-columns: auto 1fr; column-gap: 15px; align-items: center; border: 2px dashed var(--soft); border-radius: 4px; padding: 11px 15px } .gaps b { font-size: 1.1em }
+.terms { display: grid; grid-template-columns: max-content 1fr; gap: 5px 16px } .terms div { display: contents } .terms dt { color: var(--ink); font-weight: 600 } .terms dd { font-weight: 400 }
+
+#controls { display: flex; flex-wrap: wrap; gap: 10px; min-height: 34px; margin-top: 10px; justify-content: center }
+.btn { background: var(--vscode-button-background); color: var(--vscode-button-foreground); padding: 6px 18px; border-radius: 3px } .btn:hover { background: var(--vscode-button-hoverBackground) }
+.btn.quiet { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground) }
+.option { border: 1px solid var(--line); border-radius: 3px; padding: 7px 12px } .option:hover { background: var(--vscode-list-hoverBackground); border-color: var(--soft) }
+#below { margin-top: 16px } #below > * + * { margin-top: 14px }
+pre.one { white-space: pre-wrap; overflow-wrap: anywhere } pre { background: var(--vscode-textCodeBlock-background); padding: 10px 12px; border-radius: 3px; overflow-x: auto; font: .95em/1.5 var(--vscode-editor-font-family) }
+code { font: .93em var(--vscode-editor-font-family); background: var(--vscode-textCodeBlock-background); color: inherit; padding: 1px 3px; border-radius: 3px }
+summary { cursor: pointer; font-weight: 600 } details p { margin: 4px 0; max-width: 75ch } .ref { color: var(--vscode-textLink-foreground); overflow-wrap: anywhere } .ref:hover { text-decoration: underline }
+h3 { font-size: 1em } dl { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-top: 4px } dl div { display: flex; gap: 6px } dt { color: var(--soft) } dd { font-weight: 600 } .new dd { background: var(--parcel); color: #1c2430; padding: 0 5px; border-radius: 2px }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px } .cards > div { display: grid; gap: 7px; align-content: start } ol { padding-left: 22px } li + li { margin-top: 5px }
+footer { color: var(--soft); font-size: .92em; margin-top: 20px }
+
+@media (prefers-reduced-motion: no-preference) {
+  #parcel { transition: transform .8s var(--move) } .road { transition: stroke-dashoffset .8s var(--move) }
+  #tag.pop { animation: pop .18s cubic-bezier(.23, 1, .32, 1) .75s backwards }
+  .pile em { animation: done .18s cubic-bezier(.23, 1, .32, 1) backwards } .pile li:nth-child(1) em { animation-delay: 250ms } .pile li:nth-child(2) em { animation-delay: 310ms } .pile li:nth-child(3) em { animation-delay: 370ms } .pile li:nth-child(4) em { animation-delay: 430ms } .pile li:nth-child(5) em { animation-delay: 490ms } .pile li:nth-child(6) em { animation-delay: 550ms } .pile li:nth-child(7) em { animation-delay: 610ms } .pile li:nth-child(8) em { animation-delay: 670ms } .pile li:nth-child(9) em { animation-delay: 730ms }
+  @keyframes done { from { opacity: 0; transform: scale(.9) } }
+  @keyframes pop { from { opacity: 0; transform: translate(-50%, -85%) scale(.95) } }
+}
+@media (max-width: 620px) { body { padding: 12px 20px } text { font-size: 18px } .note { font-size: 15.5px } h2 { font-size: 1.35em } .pile, .line { flex-wrap: wrap } .pile ul { flex-basis: 100%; margin-left: 0 } .pic { width: 66px; height: 60px } }

@@ -1,7 +1,7 @@
 {
   "name": "day-one",
   "description": "Skills that explain a codebase: how it is built, why, what could be better, how it fails, where data goes, and good first tasks.",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "author": { "name": "Yashwanth Kumar Chavva" },
   "repository": "https://github.com/YashwanthKumar02/dayone",
   "license": "MIT"

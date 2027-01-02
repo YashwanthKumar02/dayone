@@ -10,6 +10,7 @@ const ai = require('../ai')
 const git = require('../history')
 const job = require('../task')
 const pr = require('../check')
+const gd = require('../guide')
 
 const folder = files => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dayone-test-'))
@@ -55,7 +56,7 @@ test('any chat model can read the project, is corrected when its answer has the 
       { text: 'Here it is: {"name": "x", "lines": [1, 2]}' },
     ], async (url, seen) => {
       const events = await drain(ai.runChat(root, { prompt: 'Go', schema: SCHEMA }, ai.serverChat({ url, model: 'm', key: 'k' })))
-      assert.deepEqual(events.at(-1), { result: { name: 'x', lines: [1, 2] } })
+      assert.deepEqual({ result: events.at(-1).result }, { result: { name: 'x', lines: [1, 2] } })
       assert.equal(seen[0].url, '/v1/chat/completions')
       assert.equal(seen[0].key, 'Bearer k')
       const answers = seen[1].messages.filter(m => m.role === 'tool').map(m => m.content)
@@ -106,6 +107,13 @@ test('a pull request is told only what it broke itself, and a damaged guide is n
     const out = execFileSync(process.execPath, [path.join(__dirname, '..', 'check.js')], { cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: '' } })
     assert.match(out, /^::warning file=a\.js,title=Day One guide::/m)
     assert.throws(() => execFileSync(process.execPath, [path.join(__dirname, '..', 'check.js')], { cwd: root, stdio: 'ignore', env: { ...process.env, DAYONE_FAIL: 'true' } }))
+    // A guide with fingerprints also notices code that is still there but does something else, and ignores edits elsewhere in the file.
+    const flow = ['one', 'two'].map((name, i) => ({ id: i + 1, parent: 0, name, when: '', what: '', cases: [], path: 'c.js', anchor: `function ${name}() {`, line: 1 + i * 3 }))
+    const code = 'function one() {\n  return 1\n}\nfunction two() {\n  return 2\n}\n'
+    gd.stamp(flow, () => code)
+    commit(root, 'A', 'three', { 'c.js': code, '.dayone/guide-src.json': JSON.stringify({ made: 1, folder: 'src', guide: { ...gd.newDraft({}).guide, flow } }) })
+    commit(root, 'A', 'four', { 'c.js': code.replace('return 2', 'return 3') })
+    assert.deepEqual(pr.check(root, 'HEAD^1').touched.map(p => p.where), ['Flow: two'])
   } finally { drop(root) }
 })
 

@@ -118,4 +118,4 @@ function historyText(h) {
   ].join('\n\n')
 }
 
-module.exports = { parseLog, findFacts, readHistory, lineOrigin, userName, historyText, whoKnows, changesSince, head, githubPage }
+module.exports = { git, NOISE, BOT, parseLog, findFacts, readHistory, lineOrigin, userName, historyText, whoKnows, changesSince, head, githubPage }

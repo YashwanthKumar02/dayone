@@ -1,27 +1,40 @@
 # Day One: developer onboarding for any codebase
 
-Joined a project today? Day One gives you a code tour from the main file, explains code line by line, draws the architecture and
-helps you finish a first task, in any language, without leaving VS Code.
+Joined a project today? Play it first: see in pictures why it exists, send an example through the real code, and break things to
+see what happens. Then look anything up with a code tour from the main file, line by line explanations and architecture
+diagrams, and finish a first task. In any language, without leaving VS Code.
 
-![Day One in VS Code: the call flow from the entry point, next to the code](docs/flow.png)
+![Play in VS Code: a parcel of example data travels between drawn places, next to the real line of code](docs/play.png)
 
 An AI can explain code, but a newcomer can't tell when it is wrong. So Day One shows where each claim comes from, keeps written
 reasons apart from guesses, and lets a senior check the result once for everyone who joins later.
 
 ## What you get
 
-**Without any AI, from your git history**
+**Without any AI, from your files and git history**
 
+- **Map:** a diagram of the project you can click through. Open a folder to see what is inside it and which part uses which, down to
+  one file and what uses it. With a guide, it also draws the path of a use case.
 - **History:** who to ask about each folder, the files that change most, the files that change together, and the reasons people
   wrote in commit messages.
 - **Last changed:** click a line to see the commit that last changed it, and what its author said.
 
 **With an AI you choose**: Claude Code, a model in your editor such as Copilot's, or a server of your own
 
+- **Play:** a walkthrough you operate instead of read, made for your project in five parts:
+  1. *Meet it:* why it exists, who it helps, what it can't do yet, in a few pictures. Each one links to the document it is based
+     on, or says that it is the AI's own reading.
+  2. *Run it:* send a parcel of example data along the real path, one short sentence per step, with the line of code beside it.
+     Now and then you choose where it goes next.
+  3. *Break it:* unplug a part or send something wrong. Guess what happens, then watch.
+  4. *Rebuild it:* put the steps in order from memory.
+  5. *Change it:* one small, safe change to the code you have just seen.
 - **Flow:** starts at the main file and shows what gets invoked from there, and under which condition. Pick a use case to see
   only its calls.
 - **This line:** what a line does, which use cases run it, and how control gets there.
-- **Use cases, Today, Ask:** walkthroughs that step through the code, a plan for the first day, how to run the project, and
+- **A guide for one folder:** in a large project, choose the folder you will work on. The guide goes deep there, and covers the rest
+  only where it touches that folder. Right-click a folder, or click the name after "Guide for".
+- **Use cases, Overview, Ask:** every use case step by step through the code, a plan for the first day, how to run the project, and
   answers to your questions.
 - **Task:** paste the task you were given. It shows where to start, what to be careful with and when it is done. You write the
   code, and it then checks your change against that finish line. It reads your change but does not run it.
@@ -54,7 +67,11 @@ conclusion is right, so a person can confirm a point, mark it wrong, or answer w
    - **Claude Code** (used unless you change it): install [Claude Code](https://claude.com/claude-code) and run `claude` once to sign in.
    - **A model in your editor:** sign in to Copilot, or to another extension that offers models, and pick one from the list.
    - **A server:** Ollama, LM Studio, or a company gateway that speaks the OpenAI chat format. The model must be able to use tools.
-3. Open your project, click the Day One icon in the activity bar, and choose **Write the guide**. It takes several minutes.
+3. Open your project, click the Day One icon in the activity bar, and choose **Write the guide**. You see how big the project is
+   first. Writing takes several minutes, in five parts, and you can read each part when it is done. Stop whenever you like: **Carry
+   on** continues from there, also after a restart.
+4. Press **Start** in the **Play** tab. Everything else is under **Look it up**.
+5. When code behind the guide changes, those entries are marked. **Update them** rewrites only what is no longer true.
 
 ## For a team
 
@@ -65,7 +82,7 @@ conclusion is right, so a person can confirm a point, mark it wrong, or answer w
 4. When someone asks the team, commit `.dayone`. The person to ask is told when they next open the project. Nothing is sent by itself.
 
 **Keep it correct.** In **Reports**, choose **Add the check**. On each pull request, GitHub then warns when the change removes code that the
-guide points at. It uses no AI. It notices code that is gone, not code that now means something else. To block the merge instead
+guide points at, and lists the code it explains that now does something different. It uses no AI. To block the merge instead
 of warning, add `with: { fail: true }` under the last line.
 
 What people wrote is kept when a report is written again. To add a report of your own, such as your release process, put a
@@ -84,8 +101,14 @@ skill in `.dayone/skills/<name>/SKILL.md`.
 
 ## Limits
 
+- The map reads import lines in JavaScript, TypeScript, Python, Go, Java, Kotlin, Scala, C, C++, Rust, Ruby, PHP and Dart. Calls made by
+  a framework, by text or over a network are not drawn. Other languages get boxes without arrows.
+- A changed entry is noticed when the code it points at changes, or a plain value in the same file that this code uses. A change in
+  another function that it calls is not noticed. Guides from before 0.4.0 only notice code that is gone, until you write them again.
 - Tested on Windows. Mac and Linux are untested.
 - Tested with Claude. Copilot and server models were tested only with stand-ins, and small models may write a poor guide or none.
+- Play comes from reading the code, not from running it. Every step's line of code is looked up, but what the AI says about it, and how a
+  break ends, can be wrong. It covers one use case. Guides from before 0.4.0 have none until you choose **Make the walkthrough**.
 - Nobody has measured yet how much time it saves. [trial/](https://github.com/YashwanthKumar02/dayone/tree/main/trial) has everything to measure it with your own new joiners.
 - PDFs need Edge or Chrome on the computer. Without one, you get a web page to print.
 - Only the first folder of a workspace, and the last 3,000 commits, are covered. Pull request discussions are not read.

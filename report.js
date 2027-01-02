@@ -4,11 +4,12 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { findAnchor, isSecret, mismatch, GUIDE_SCHEMA, STR, INT, list, obj } = require('./core')
+const { findAnchor, isSecret, mismatch, STR, INT, list, obj } = require('./core')
+const { refs } = require('./guide')
 
 const REPORT_SCHEMA = obj({
   headline: STR,
-  nodes: list(obj({ id: STR, label: STR, note: STR })),
+  nodes: list(obj({ id: STR, label: STR, note: STR, path: STR })),
   edges: list(obj({ from: STR, to: STR, label: STR })),
   items: list(obj({
     title: STR, text: STR, basis: { type: 'string', enum: ['documented', 'code', 'inferred'] },
@@ -17,6 +18,10 @@ const REPORT_SCHEMA = obj({
   })),
   questions: list(obj({ text: STR, path: STR })),
 })
+
+// Reports from before 0.3.0 have no path on their boxes.
+const SAVED = structuredClone(REPORT_SCHEMA)
+SAVED.properties.nodes.items.required = ['id', 'label', 'note']
 
 const ORDER = ['architecture', 'decisions', 'improvements', 'failures', 'data', 'first-tasks']
 
@@ -36,7 +41,7 @@ code before you claim anything about it. The git history has been read for you a
 Fill the fields like this:
 - headline: the answer in 2 or 3 plain sentences.
 - nodes and edges: one diagram, as the instructions above ask for. 4 to 12 nodes: \`label\` is a name of at most 4 words, \`note\`
-  says its job in at most 8 words. \`from\` and \`to\` are node ids, and an edge \`label\` says what passes, in at most 8 words.
+  says its job in at most 8 words, and \`path\` is the folder or file it stands for, or empty if it is not in this project. \`from\` and \`to\` are node ids, and an edge \`label\` says what passes, in at most 8 words.
   At most 16 edges. Both are empty if no diagram is asked for.
 - items: the points of the report, most important first. \`text\` is 2 to 4 sentences. \`points\` holds the labelled parts that the
   instructions above ask for.
@@ -62,8 +67,7 @@ ${history}`
 /** Does `value` have the shape `schema` asks for? Shared files come from other people, so they are checked. */
 const fits = (schema, value) => !mismatch(schema, value)
 const text = v => v === undefined || typeof v === 'string'
-const fitsGuide = s => Number.isFinite(s?.made) && fits(GUIDE_SCHEMA, s.guide) && text(s.ai)
-const fitsSaved = s => Number.isFinite(s?.made) && text(s.ai) && fits(REPORT_SCHEMA, s.report) && Array.isArray(s.kept) && !!s.reviews && typeof s.reviews === 'object' &&
+const fitsSaved = s => Number.isFinite(s?.made) && text(s.ai) && fits(SAVED, s.report) && Array.isArray(s.kept) && !!s.reviews && typeof s.reviews === 'object' &&
   [...s.kept, ...Object.values(s.reviews)].every(r => r && [r.about, r.note, r.by, r.at, r.verdict].every(text))
 
 const squash = s => s.replace(/\s+/g, ' ').trim()
@@ -104,15 +108,9 @@ const reader = root => {
 
 /** Every place a saved guide or report points at, with what it is for. Anchors that were wrong from the start are blank. */
 function references(name, saved) {
-  const g = saved.guide, of = (items, where) => items.map(x => ({ where: where(x), path: x.path, line: x.line, anchor: x.anchor }))
-  const all = g ? [...g.use_cases.flatMap(u => of(u.steps, s => `Use case "${u.title}", step "${s.title}"`)), ...of(g.flow, f => `Flow: ${f.name}`), ...of(g.parts, p => `Part: ${p.name}`),
-    ...of(g.changes, c => `How to change: ${c.want}`), ...of(g.gotchas, c => `Watch out: ${c.text}`), ...of(g.checks, c => `Question: ${c.question}`)]
+  const all = saved.guide ? refs(saved.guide).map(r => ({ where: r.where, path: r.item.path, line: r.item.line, anchor: r.item.anchor, print: r.item.print }))
     : saved.report.items.flatMap(i => i.evidence.filter(e => !/^(commit )?[0-9a-f]{7,40}$/i.test(e.source)).map(e => ({ where: `Report ${name.slice(7, -5)}: ${i.title}`, path: e.source, line: e.line, anchor: e.quote })))
   return all.filter(r => r.anchor.trim())
-}
-/** Blank the anchors that the AI got wrong, so that they are not taken for code that changed later. */
-function dropWrongAnchors(guide, read) {
-  for (const x of [...guide.use_cases.flatMap(u => u.steps), ...guide.flow, ...guide.parts, ...guide.changes, ...guide.gotchas, ...guide.checks]) if (!findAnchor(read(x.path) ?? '', x.anchor, x.line)) x.anchor = ''
 }
 
 /** What people wrote on a report, to keep when it is written again. */
@@ -127,7 +125,7 @@ const inline = s => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\
 const day = at => new Date(at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
 const BASIS = { documented: 'Written down', code: 'Seen in the code', inferred: 'The AI’s judgement', none: 'No source found' }
 
-function reportHtml(title, saved, { items, ask = () => [], live }) {
+function reportHtml(title, saved, { items, ask = () => [], live, exists = () => false }) {
   const { report, reviews, kept } = saved, checked = report.items.filter((_, i) => reviews['i' + i]?.verdict).length
   const said = r => `<p class="said">${r.verdict ? `<strong>${r.verdict === 'right' ? 'Confirmed' : 'Marked wrong'}</strong>${r.note ? ': ' : ''}` : ''}${esc(r.note ?? '')} <span class="soft">${esc(r.by)}, ${day(r.at)}</span></p>`
   const act = (key, verdict, label) => `<button class="ref" data-review="${key}" data-verdict="${verdict}">${label}</button>`
@@ -136,11 +134,11 @@ function reportHtml(title, saved, { items, ask = () => [], live }) {
     return `<li class="${e.ok ? '' : 'bad'}">${live && e.ok && !e.hash ? `<button class="ref file" data-path="${esc(e.source)}" data-line="${e.line}" data-anchor="${esc(e.quote)}">${esc(name)}</button>` : `<span class="file">${esc(name)}</span>`}
       ${e.ok ? '' : ' <strong>not found</strong>'} <q>${esc(squash(e.quote))}</q></li>`
   }
-  const svg = diagram(report.nodes, report.edges)
+  const svg = diagram(report.nodes.map(n => live && n.path && exists(n.path) ? { ...n, go: n.path } : n), report.edges)
   return `<article><h1>${esc(title)}</h1><p class="lead">${inline(report.headline)}</p>
     <p class="soft">Written by ${esc(saved.ai ?? 'Claude')} on ${day(saved.made)}. ${checked ? `A person has checked ${checked} of ${report.items.length} points.` : 'No person has checked it yet.'}
       Every source below was looked up in the files and commit history.</p>
-    ${svg ? `<figure>${svg}</figure>` : ''}
+    ${svg ? `<figure>${svg}</figure>${svg.includes('data-go') ? '<p class="soft">Click a box to see what is inside it.</p>' : ''}` : ''}
     ${items.map((item, i) => `<section><h2>${inline(item.title)}</h2><p><span class="basis ${item.basis}">${BASIS[item.basis]}</span></p><p>${inline(item.text)}</p>
       ${item.points.length ? `<dl>${item.points.map(p => `<dt>${esc(p.label)}</dt><dd>${inline(p.text)}</dd>`).join('')}</dl>` : ''}
       <ul class="sources">${item.evidence.map(source).join('')}</ul>${reviews['i' + i] ? said(reviews['i' + i]) : ''}
@@ -178,6 +176,9 @@ function diagram(nodes, edges) {
   for (const n of sorted) { const next = n.out.filter(l => !l.back).map(l => l.b.layer); if (!led.has(n) && next.length) n.layer = Math.min(...next) - 1 }
   const layers = []
   const put = n => { (layers[n.layer] ??= []).push(n); return n }
+  // Boxes without an arrow go below the others in short rows: one long row would shrink the whole picture.
+  const linked = new Set(links.flatMap(l => [l.a, l.b])), bottom = Math.max(-1, ...[...linked].map(n => n.layer)) + 1
+  sorted.filter(n => !linked.has(n)).reverse().forEach((n, i) => { n.layer = bottom + Math.floor(i / 4) })
   for (const n of sorted) put(n)
   // Long arrows get a stop on every layer they cross, so they go around boxes.
   for (const l of links) {
@@ -200,7 +201,7 @@ function diagram(nodes, edges) {
   for (const layer of layers) {
     const h = Math.max(...layer.map(n => n.stop ? 0 : 22 + n.name.length * 17 + n.job.length * 14))
     for (const n of layer) { n.y = y; n.h = h }
-    y += h + 64
+    y += h + (layer.some(n => linked.has(n)) || layer === layers.at(-1) ? 64 : 24)
   }
   const half = Math.max(330, ...layers.map(l => l.at(-1).x + l.at(-1).w / 2 + 20)), width = half * 2
   const X = n => n.x + half
@@ -224,9 +225,9 @@ function diagram(nodes, edges) {
     const [[ax, ay], [bx, by]] = pts, mx = (ax + bx) / 2, my = (ay + by) / 2
     marks.push(`<circle cx="${mx}" cy="${my}" r="9" fill="#ffe66b"/>${t(mx, my + 4, i + 1, 'text-anchor="middle" font-size="11" font-weight="600"')}`)
   })
-  const boxes = [...byId.values()].map(n => `<rect x="${X(n) - n.w / 2}" y="${n.y}" width="${n.w}" height="${n.h}" rx="4" fill="#f4f6f8" stroke="#8793a1"/>
+  const boxes = [...byId.values()].map(n => `${n.go === undefined ? '<g>' : `<g class="go" role="button" tabindex="0" data-go="${esc(n.go)}" aria-label="Open ${esc(n.label)}">`}<title>${esc(n.go ?? n.label)}</title><rect x="${X(n) - n.w / 2}" y="${n.y}" width="${n.w}" height="${n.h}" rx="4" fill="#f4f6f8" stroke="#8793a1"/>
     ${n.name.map((s, i) => t(X(n), n.y + 24 + i * 17, s, 'text-anchor="middle" font-size="14" font-weight="600"')).join('')}
-    ${n.job.map((s, i) => t(X(n), n.y + 24 + n.name.length * 17 + i * 14, s, 'text-anchor="middle" font-size="11.5" fill="#4a5563"')).join('')}`)
+    ${n.job.map((s, i) => t(X(n), n.y + 24 + n.name.length * 17 + i * 14, s, 'text-anchor="middle" font-size="11.5" fill="#4a5563"')).join('')}</g>`)
   y -= 30
   const legend = links.flatMap((l, i) => wrap(`${l.a.label} → ${l.b.label}: ${l.label}`, Math.floor((width - 70) / 6.6)).map((s, k) => {
     y += k ? 15 : 20
@@ -235,6 +236,17 @@ function diagram(nodes, edges) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${y + 20}" viewBox="0 0 ${width} ${y + 20}" font-family="Segoe UI, system-ui, sans-serif" fill="#1c2430" role="img" aria-label="Diagram. The list under it says what each numbered arrow means.">
     <defs><marker id="tip" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#5b6675"/></marker></defs>
     <rect width="100%" height="100%" fill="#fff"/>${arrows.join('')}${boxes.join('')}${marks.join('')}${legend.join('')}</svg>`
+}
+
+/** A page of the map, from `look` in map.js. */
+function mapHtml(name, v, { cases = [], walk, guided }) {
+  const up = v.at ? v.at.split('/') : [], go = (to, label) => `<button class="ref" data-go="${esc(to)}">${esc(label)}</button>`
+  return `<article><h1>${esc(up.at(-1) ?? name)}</h1><p class="file">${[go('', name), ...up.slice(0, -1).map((p, i) => go(up.slice(0, i + 1).join('/'), p)), ...(up.length ? [`<span>${esc(up.at(-1))}</span>`] : [])].join(' / ')}</p>
+    <div class="bar">${v.isFile ? `<button class="ref" data-path="${esc(v.at)}" data-line="1" data-anchor="">Open the code</button>` : v.at ? `<button class="ref" data-do="guide">${guided ? 'Read the guide for this folder' : 'Write a guide for this folder'}</button>` : ''}<button class="ref" data-do="png">Save as PNG</button><button class="ref" data-do="svg">Save as SVG</button></div>
+    ${cases.length && !v.isFile ? `<p><select data-walk aria-label="What the arrows show"><option value="">Arrows: which part uses which</option>${cases.map((c, i) => `<option value="${i}" ${walk === i ? 'selected' : ''}>Follow: ${esc(c.replaceAll('`', ''))}</option>`).join('')}</select></p>` : ''}
+    ${v.nodes.length ? `<figure>${diagram(v.nodes, v.edges)}</figure>` : `<p>${walk === undefined ? 'There are no files here.' : 'This use case does not pass through here.'}</p>`}
+    <p class="soft">${walk === undefined ? v.isFile ? 'What uses this file, and what it uses.' : 'An arrow points at what is used.' : 'The arrows follow the steps of the use case, in order.'} Click a box to open it. Made from the files${walk === undefined ? ', their import lines' : ', the guide'} and git, without an AI${walk === undefined ? '. Calls made by a framework or over a network are not shown' : ''}.${v.weaker ? ` ${v.weaker} weaker arrows are left out.` : ''}${v.hidden ? ` ${v.hidden} more ${v.hidden === 1 ? 'box is' : 'boxes are'} only in the list below.` : ''}</p>
+    ${v.boxes.map(b => `<section><h2>${go(b.path, b.name)}</h2>${b.role ? `<p>${inline(b.role)}</p>` : ''}<p class="soft">${[b.about, b.commits && `${b.commits} commits`, b.by.length && `most by ${b.by.join(' and ')}`, b.outside && `used from outside in ${b.outside} places`].filter(Boolean).map(esc).join(', ')}</p></section>`).join('')}</article>`
 }
 
 /* ---- saving ---- */
@@ -267,4 +279,4 @@ async function savePdf(html, file, browser = findBrowser()) {
   } finally { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch { /* the browser still holds a temp file */ } }
 }
 
-module.exports = { REPORT_SCHEMA, ORDER, fitsGuide, references, dropWrongAnchors, esc, inline, parseSkill, reportPrompt, fits, fitsSaved, checkItems, reader, teamNotes, reportHtml, diagram, page, savePdf }
+module.exports = { REPORT_SCHEMA, ORDER, references, esc, inline, parseSkill, reportPrompt, fits, fitsSaved, checkItems, reader, teamNotes, reportHtml, mapHtml, diagram, page, savePdf }

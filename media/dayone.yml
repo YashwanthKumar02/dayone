@@ -10,4 +10,4 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-      - uses: YashwanthKumar02/dayone@v0.2.0
+      - uses: YashwanthKumar02/dayone@v0.4.0

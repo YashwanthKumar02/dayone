@@ -43,33 +43,67 @@ function showLine(m) {
 }
 
 /* ---- the "Project" view ---- */
-let stale = 0, guide, tree, made, ticks, walking = null, filter = 0, answer = '', busy = false, ai = 'Claude'
-const TABS = { flow: 'Flow', cases: 'Use cases', today: 'Today', task: 'Task', reports: 'Reports', history: 'History', ask: 'Ask' }
+let old = {}, guide, tree, made, updated, ticks, walking = null, filter = 0, answer = '', busy = false, building = false, ai = 'Claude'
+let played, lastLook = 'flow'
+const TABS = { play: 'Play', look: 'Look it up', task: 'Task', reports: 'Reports', history: 'History', ask: 'Ask' }
+const LOOK = { flow: 'Flow', cases: 'Use cases', today: 'Overview' }, PARTS = { meet: 'Meet it', run: 'Run it', break: 'Break it', rebuild: 'Rebuild it', change: 'Change it' }
 function view(name) {
-  for (const b of document.querySelectorAll('nav button')) b.setAttribute('aria-selected', b.dataset.view === name)
+  if (name === 'look') name = lastLook
+  if (name in LOOK) lastLook = name
+  for (const b of document.querySelectorAll('nav button, #look button')) b.setAttribute('aria-selected', b.dataset.view === name || (b.dataset.view === 'look' && name in LOOK))
+  $('#look').hidden = !(name in LOOK)
   for (const v of document.querySelectorAll('.view')) v.hidden = v.id !== name
 }
 function offer(m) {
-  const html = m.name ? `<h2>Understand ${esc(m.name)}</h2>
-    <p>The AI reads the whole project, finds where control starts, and maps what gets invoked from there in each use case.</p>
-    <p class="soft">It takes several minutes and uses your plan. Code is sent to <strong>${esc(ai)}</strong>; common secret files such as .env are not. The <button class="ref" data-view="history">History</button> tab works without an AI.</p>
-    ${m.error ? `<p class="bad">${inline(m.error)}</p>` : ''}<button class="btn" data-do="build">Write the guide</button> <button class="ref" data-post="chooseAi">Use another AI</button>`
+  const big = m.size && m.size.files > 1500, size = m.size ? `${m.size.files.toLocaleString()} files, about ${m.size.lines.toLocaleString()} lines` : ''
+  const html = m.name ? `<h2>Understand ${esc(m.folder || m.name)}</h2>
+    <p>The AI reads ${m.folder ? 'this folder and what touches it' : 'the whole project'}, and makes a walkthrough you play: why it exists, how it works, and what happens when you break it. Behind it is a full guide to look things up in.</p>
+    ${size ? `<p><strong>${size}.</strong> ${big ? 'That is too much for one guide to cover well. Choose the folder you will work on, and get a guide that goes deep there.' : ''}</p>` : ''}
+    ${big ? '<button class="btn" data-post="chooseFolder">Choose a folder</button>' : ''}
+    <p class="soft">It takes several minutes and uses your plan. You can read the first part while the rest is written, and a guide that was stopped carries on where it was. Code is sent to <strong>${esc(ai)}</strong>; common secret files such as .env are not. The <button class="ref" data-post="map">map</button> and the <button class="ref" data-view="history">History</button> tab work without an AI.</p>
+    <button class="btn ${big ? 'quiet' : ''}" data-do="build">Write the guide</button> <button class="ref" data-post="chooseAi">Use another AI</button>`
     : '<p>Open a project folder first.</p>'
-  for (const id of ['flow', 'cases', 'today']) $('#' + id).innerHTML = html
+  for (const id of ['play', ...Object.keys(LOOK)]) $('#' + id).innerHTML = html
 }
 function waiting() {
-  for (const id of ['cases', 'today']) $('#' + id).innerHTML = '<p class="soft">The guide is being written.</p>'
-  $('#flow').innerHTML = '<h2>Reading the project</h2><p>You can keep working. Clicking a line and asking questions already work.</p><div id="activity" class="soft file"></div>'
+  for (const id of ['cases', 'today']) $('#' + id).innerHTML = '<p class="soft">This part is not written yet.</p>'
+  $('#play').innerHTML = $('#flow').innerHTML = '<h2>Reading the code</h2><p>You can keep working. Clicking a line, asking questions and the map already work.</p>'
 }
+function showStatus(m) {
+  const box = $('#status'), n = Object.keys(old).length, act = (type, label) => `<button class="ref" data-post="${type}">${label}</button>`
+  if (!m.name) return void (box.hidden = true)
+  box.hidden = false
+  const stages = m.draft?.stages ?? [], done = stages.filter(s => s.done).length
+  box.innerHTML = `<div class="acts"><span>Guide for <button class="ref" data-post="chooseFolder" title="Choose another folder">${esc(m.folder || 'the whole project')}</button></span>${act('map', 'Map')}</div>` +
+    (m.error ? `<p class="bad">${inline(m.error)}</p>` : '') +
+    (m.updating ? `<p>Updating what changed <button class="ref" data-post="halt1">Stop</button></p><p class="soft file" data-stage="update"></p>`
+      : m.building ? `<progress max="${stages.length}" value="${done}" aria-label="Parts written"></progress>${stages.map(s => `<p>${s.done ? 'Done' : 'To do'}: ${esc(s.name)}${s.done ? '' : `<br><span class="soft file" data-stage="${s.id}">${esc(s.doing ?? '')}</span>`}</p>`).join('')}${act('halt1', 'Stop, and keep what is written')}`
+      : m.draft ? `<p>${done} of ${stages.length} parts are written.${m.draft.from === ai ? '' : ` ${esc(ai)} can carry on from what ${esc(m.draft.from)} wrote.`}</p><div class="acts">${act('build', 'Carry on')}${act('chooseAi', 'Use another AI')}${act('dropDraft', m.kept ? 'Throw the new one away' : 'Throw it away')}</div>`
+      : n ? `<p>The code behind ${n} ${n === 1 ? 'entry' : 'entries'} has changed since.</p><div class="acts">${act('update', `Update ${n === 1 ? 'it' : 'them'}`)}</div>` : '')
+}
+const mark = key => old[key] ? `<span class="bad">${old[key] === 'gone' ? 'this code is gone' : 'this code has changed'}</span>` : ''
 const task = (id, html) => `<label class="task"><input type="checkbox" data-tick="${id}" ${ticks.has(id) ? 'checked' : ''}><span>${html}</span></label>`
 function progress() {
   const boxes = [...document.querySelectorAll('[data-tick]')], done = boxes.filter(b => b.checked).length
   $('#progress').innerHTML = `<progress max="${boxes.length}" value="${done}" aria-label="Progress"></progress><p class="soft">${done} of ${boxes.length} done</p>`
 }
+function showPlay(m) {
+  const p = guide.play, done = new Set(played?.done), writing = m?.building ?? building
+  if (!p) return void ($('#play').innerHTML = `<h2>What it does</h2><p>${inline(guide.summary)}</p>` + (writing || m?.draft ? '<p class="soft">The walkthrough is not written yet.</p>'
+    : `<h2>Play it</h2><p>Make a walkthrough with pictures: why the project exists, how it works, and what happens when you break it. It takes ${esc(ai)} a few minutes.</p><button class="btn" data-post="addPlay">Make the walkthrough</button>`))
+  const next = Object.keys(PARTS).find(id => !done.has(id)), drift = Object.keys(old).filter(k => k.startsWith('play.')).length
+  $('#play').innerHTML = `<h2>${inline(p.intro.what.say)}</h2><p>See why it exists, then send an example through the real code: ${inline(p.title)}.</p>
+    <button class="btn" data-post="play">${!played ? 'Start' : next ? 'Carry on' : 'Play it again'}</button>
+    <ol class="parts">${Object.entries(PARTS).map(([id, name]) => `<li class="${done.has(id) ? 'soft' : ''}">${name}${done.has(id) ? ' ✓' : ''}</li>`).join('')}</ol>
+    ${drift ? `<p class="bad">The code behind ${drift} of its steps has changed.</p>` : ''}
+    <h2>Then go further</h2><p><button class="ref" data-view="cases">Step through the other use cases</button></p><p><button class="ref" data-view="task">Do a real task</button></p>`
+}
 function showFlow() {
+  if (!guide.flow.length) return void ($('#flow').innerHTML = '<p class="soft">This part is not written yet. <button class="ref" data-view="today">Read the overview</button></p>')
+  const place = new Map(guide.flow.map((f, i) => [f.id, i]))
   const used = n => !filter || n.cases.includes(filter) || n.children.some(used)
   const draw = (nodes, depth) => nodes.filter(used).map(n => {
-    const row = `<button class="fn" ${at(n)} data-node>${plain(n.name)}</button> <span class="soft">${inline(n.when)}</span>
+    const row = `<button class="fn" ${at(n)} data-node>${plain(n.name)}</button> <span class="soft">${inline(n.when)}</span> ${mark('flow.' + place.get(n.id))}
       <div class="more"><p>${inline(n.what)}</p>${n.cases.length ? `<p class="soft">Used in ${n.cases.map(c => guide.use_cases[c - 1] ? `<button class="ref" data-case="${c - 1}" title="${plain(guide.use_cases[c - 1].title)}">case ${c}</button>` : '').filter(Boolean).join(', ')}</p>` : ''}</div>`
     const inside = n.children.filter(used)
     return inside.length ? `<details ${filter || depth < 2 ? 'open' : ''}><summary>${row}</summary><div class="tree">${draw(inside, depth + 1)}</div></details>` : `<div class="leaf">${row}</div>`
@@ -82,16 +116,16 @@ function showFlow() {
 function showCases() {
   if (walking === null) {
     $('#cases').innerHTML = '<h2>What people do with it</h2><p class="soft">Pick one and step through the code that makes it happen.</p>' +
-      guide.use_cases.map((u, i) => `<button class="case" data-case="${i}"><h3>${i + 1}. ${plain(u.title)}</h3><p class="soft">${u.steps.length} steps</p></button>`).join('')
+      guide.use_cases.map((u, i) => `<button class="case" data-case="${i}"><h3>${i + 1}. ${plain(u.title)}</h3><p class="soft">${u.steps.length ? `${u.steps.length} steps` : 'The steps are not written yet'}</p></button>`).join('')
     return
   }
   const u = guide.use_cases[walking]
   $('#cases').innerHTML = `<button class="ref" data-do="all">All use cases</button><h2>${walking + 1}. ${plain(u.title)}</h2><p>${inline(u.story)}</p>
     <button class="ref" data-do="calls">See its calls from the start</button>
-    <ol class="steps">${u.steps.map((s, i) => `<li><button data-step="${i}">${plain(s.title)}</button><div><p>${inline(s.explain)}</p>${ref(s)}
+    <ol class="steps">${u.steps.map((s, i) => `<li><button data-step="${i}">${plain(s.title)}</button><div><p>${inline(s.explain)}</p>${ref(s)} ${mark(`use_cases.${walking}.steps.${i}`)}
       <div class="walk">${i ? `<button class="btn quiet" data-step="${i - 1}">Back</button>` : ''}${i < u.steps.length - 1 ? `<button class="btn" data-step="${i + 1}">Next step</button>` : '<button class="btn" data-do="all">Finish</button>'}</div></div></li>`).join('')}</ol>`
 }
-function walk(i) { if (!guide?.use_cases[i]) return; walking = i; showCases(); view('cases'); $('#cases').scrollTop = 0; step(0) }
+function walk(i) { if (!guide?.use_cases[i]) return; walking = i; showCases(); view('cases'); $('#cases').scrollTop = 0; if (guide.use_cases[i].steps.length) step(0) }
 function step(i) {
   const s = guide.use_cases[walking].steps[i], items = document.querySelectorAll('.steps li')
   if (!s) return
@@ -102,18 +136,19 @@ function step(i) {
 }
 function showGuide() {
   const g = guide, rows = (items, draw) => `<div class="rows">${items.map((x, i) => `<div>${draw(x, i)}</div>`).join('')}</div>`
-  $('#today').innerHTML = `${stale ? `<p class="bad">${stale} ${stale === 1 ? 'place' : 'places'} in this guide ${stale === 1 ? 'points' : 'point'} at code that has changed since. Treat those parts with care, or write it again.</p>` : ''}<h2>What this project does</h2><p>${inline(g.summary)}</p><p>${inline(g.users)}</p><h2>Your day</h2><div id="progress"></div>
+  const part = (items, title, html) => items.length ? `<h2>${title}</h2>${html}` : ''
+  $('#today').innerHTML = `<h2>What it does</h2><p>${inline(g.summary)}</p><p>${inline(g.users)}</p>${part(g.day, 'Your day', '<div id="progress"></div>')}
     ${rows(g.day, (b, i) => `<h3>${esc(b.when)}</h3><p>${inline(b.goal)}</p>${b.tasks.map((t, j) => task(`t${i}.${j}`, inline(t.text) +
       (g.use_cases[t.use_case - 1] ? ` <button class="ref" data-case="${t.use_case - 1}">Walk through it</button>` : ''))).join('')}`)}
-    <h2>Before you leave</h2><p>Answer each one out loud, then check yourself. Tick the ones you got right.</p>
-    ${rows(g.checks, (c, i) => `<details class="check"><summary>${inline(c.question)}</summary><p>${inline(c.answer)}</p>${ref(c)}</details>${task('c' + i, 'I got this right')}`)}
+    ${part(g.checks, 'Before you leave', '<p>Answer each one out loud, then check yourself. Tick the ones you got right.</p>')}
+    ${rows(g.checks, (c, i) => `<details class="check"><summary>${inline(c.question)}</summary><p>${inline(c.answer)}</p>${ref(c)} ${mark('checks.' + i)}</details>${task('c' + i, 'I got this right')}`)}
     <h2>Run it</h2>${g.run.length ? rows(g.run, r => `<pre><code>${esc(r.command)}</code></pre><p>${inline(r.why)}</p>`) : '<p class="soft">The project does not say how to run it.</p>'}
-    <h2>The parts</h2>${rows(g.parts, p => `<h3>${inline(p.name)}</h3><p>${inline(p.role)}</p>${ref(p)}`)}
-    <h2>If you want to change something</h2>${rows(g.changes, c => `<h3>${inline(c.want)}</h3><p>${inline(c.how)}</p>${ref(c)}`)}
-    <h2>Watch out for</h2>${rows(g.gotchas, c => `<p>${inline(c.text)}</p>${ref(c)}`)}
-    <h2>Words you will hear</h2>${rows(g.glossary, t => `<h3>${inline(t.term)}</h3><p>${inline(t.meaning)}</p>`)}
-    <p class="soft">Written ${new Date(made).toLocaleString()}. <button class="ref" data-do="build">Write it again</button></p>`
-  progress(); showCases(); showFlow()
+    <h2>The parts</h2>${rows(g.parts, (p, i) => `<h3>${inline(p.name)}</h3><p>${inline(p.role)}</p>${ref(p)} ${mark('parts.' + i)}`)}
+    ${part(g.changes, 'If you want to change something', rows(g.changes, (c, i) => `<h3>${inline(c.want)}</h3><p>${inline(c.how)}</p>${ref(c)} ${mark('changes.' + i)}`))}
+    ${part(g.gotchas, 'Watch out for', rows(g.gotchas, (c, i) => `<p>${inline(c.text)}</p>${ref(c)} ${mark('gotchas.' + i)}`))}
+    ${part(g.glossary, 'Words you will hear', '')}${rows(g.glossary, t => `<h3>${inline(t.term)}</h3><p>${inline(t.meaning)}</p>`)}
+    <p class="soft">Written ${new Date(made).toLocaleString()}. ${updated ? `Updated ${new Date(updated).toLocaleString()}.` : ''} <button class="ref" data-post="again">Write it again</button></p>`
+  if (g.day.length) progress(); showCases(); showFlow()
 }
 
 function showReports({ reports, shared, files, check, github }) {
@@ -183,15 +218,15 @@ const receive = {
   doing(m) { const at = [...document.querySelectorAll('[data-doing]')].find(x => x.dataset.doing === m.id); if (at) at.textContent = m.text },
   line(m) { document.body.innerHTML = `<div class="stack" aria-live="polite">${showLine(m)}</div>` },
   guide(m) {
-    ({ ai, stale } = m)
-    if (m.building) return waiting()
-    if (!m.guide) return offer(m)
+    ({ ai, old, building, played } = m)
+    showStatus(m)
+    if (!m.guide) { guide = null; return m.building ? waiting() : m.draft ? waiting() : offer(m) }
     if (m.made !== made) { walking = null; filter = 0 }
-    ({ guide, tree, made } = m); ticks = new Set(m.ticks)
-    showGuide()
-    if (m.error) $('#flow').insertAdjacentHTML('afterbegin', `<p class="bad">${inline(m.error)}</p>`)
+    ({ guide, tree, made, updated } = m); ticks = new Set(m.ticks)
+    showGuide(); showPlay(m)
   },
-  activity(m) { $('#activity')?.insertAdjacentHTML('afterbegin', `<div>${esc(m.text)}</div>`) },
+  played(m) { played = m.progress; if (guide?.play) showPlay() },
+  activity(m) { const at = $(`[data-stage="${m.id}"]`); if (at) at.textContent = m.text },
   walk(m) { walk(m.index) },
   question(m) {
     view('ask')
@@ -250,11 +285,11 @@ document.addEventListener('change', e => {
 if (document.body.classList.contains('line')) {
   document.body.innerHTML = '<p class="soft">Click any line of code to see what it does, which use cases run it, and how control gets there.</p>'
 } else {
-  document.body.innerHTML = `<nav role="tablist">${Object.entries(TABS).map(([id, name]) => `<button role="tab" data-view="${id}">${name}</button>`).join('')}</nav>
-    ${['flow', 'cases', 'today', 'task', 'reports', 'history'].map(id => `<div class="view stack" id="${id}"></div>`).join('')}
+  document.body.innerHTML = `<nav role="tablist">${Object.entries(TABS).map(([id, name]) => `<button role="tab" data-view="${id}">${name}</button>`).join('')}</nav><div id="look" role="tablist" hidden>${Object.entries(LOOK).map(([id, name]) => `<button role="tab" data-view="${id}">${name}</button>`).join('')}</div><div id="status" class="stack" hidden></div>
+    ${['play', 'flow', 'cases', 'today', 'task', 'reports', 'history'].map(id => `<div class="view stack" id="${id}"></div>`).join('')}
     <div class="view" id="ask"><div id="team"></div><div id="chat" class="stack" aria-live="polite"><p class="soft">Ask anything about the project. The AI reads the code before it answers.</p></div>
     <form><textarea aria-label="Your question" placeholder="What happens when…" required></textarea><button class="btn">Ask</button></form></div>`
-  view('flow')
+  view('play')
   document.addEventListener('submit', e => {
     if (e.target.id !== 'wish') return
     e.preventDefault()

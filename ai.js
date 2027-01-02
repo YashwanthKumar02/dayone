@@ -30,7 +30,11 @@ async function useTool(root, name, input) {
   if (name === 'Glob') {
     const spec = `:(glob)${pattern.replace(/^(\.?\/)+/, '')}`
     const out = await git(root, ['ls-files', '-co', '--exclude-standard', '--', spec, ...HIDE]).catch(() => walk(root, pattern))
-    return clip(out, 'Use a narrower pattern.') || 'No files match.'
+    if (out.length <= 30000) return out || 'No files match.'
+    // A list cut off in the middle would hide whole folders, so show where the files are instead.
+    const folders = new Map(), names = out.split('\n').filter(Boolean), fixed = pattern.replace(/^(\.?\/)+/, '').split('/').findIndex(p => /[*?[]/.test(p))
+    for (const f of names) { const d = f.split('/').slice(0, Math.max(0, fixed) + 2).slice(0, f.split('/').length - 1).join('/') || '(top level)'; folders.set(d, (folders.get(d) ?? 0) + 1) }
+    return clip(`${names.length} files match, too many to list. How many in each folder:\n${[...folders].map(([d, n]) => `${d}: ${n}`).join('\n')}\nAsk again for one of these folders.`, 'Use a narrower pattern.')
   }
   if (name === 'Grep') {
     const args = ['-nIE', '-m', '40', '--exclude-standard', '-e', pattern, '--', '.', ...HIDE]
@@ -84,20 +88,25 @@ async function* runChat(root, { prompt, schema, system, session, quick }, chat, 
       let value // some models write the answer out instead of calling the tool
       try { value = JSON.parse(reply.text.slice(reply.text.indexOf('{'), reply.text.lastIndexOf('}') + 1)) } catch { /* not JSON */ }
       wrong = value ? check(value) : 'Call the tool `finish` with your answer, or a reading tool if you need to see more.'
-      if (!wrong) return void (yield { result: value })
+      if (!wrong) return void (yield { result: value, session: messages })
       messages.push({ role: 'user', text: wrong })
     }
     for (const call of reply.calls) {
       let text
       if (call.name === 'finish' && schema) {
         text = wrong = check(call.input)
-        if (!wrong) return void (yield { result: call.input })
+        if (!wrong) {
+          // Every call needs a reply, or the conversation can't be carried on.
+          for (const c of reply.calls.slice(reply.calls.indexOf(call))) messages.push({ role: 'tool', id: c.id, text: 'Received.' })
+          return void (yield { result: call.input, session: messages })
+        }
       } else {
         yield { tool: call.name, target: String(call.input?.path ?? call.input?.pattern ?? '') }
         try { text = await useTool(root, call.name, call.input ?? {}) } catch (e) { text = `Failed: ${e.message.split('\n')[0]}` }
       }
       messages.push({ role: 'tool', id: call.id, text })
     }
+    yield { session: messages }
     if (wrong && ++refused === 4) return void (yield { error: 'This model did not manage to give an answer in the right form. Try a larger one.' })
   }
   yield { error: 'The model kept reading without finishing. Try a larger one.' }
@@ -144,9 +153,10 @@ const serverChat = ({ url, model, key }) => async function* (messages, tools, si
   }
 }
 
-/** The same job with Claude Code. `quick` is a click on a line: a small model and no tools. */
-const runClaude = (root, { prompt, schema, system, session, quick }, { signal }) => core.runClaude(root, prompt, [
-  ...(quick ? ['--model', 'haiku', '--effort', 'low'] : []), ...(system ? ['--append-system-prompt', system] : ['--no-session-persistence']),
-  ...(schema ? ['--json-schema', JSON.stringify(schema)] : []), ...(session ? ['--resume', session] : [])], { signal, ...(quick && { tools: '' }) })
+/** The same job with Claude Code. `quick` is a click on a line: a small model and no tools. `keep` lets it be picked up later,
+ *  and `fork` carries on from a conversation without adding to it. */
+const runClaude = (root, { prompt, schema, system, session, quick, keep, fork }, { signal }) => core.runClaude(root, prompt, [
+  ...(quick ? ['--model', 'haiku', '--effort', 'low'] : []), ...(system ? ['--append-system-prompt', system] : keep ? [] : ['--no-session-persistence']),
+  ...(schema ? ['--json-schema', JSON.stringify(schema)] : []), ...(session ? ['--resume', session, ...(fork ? ['--fork-session'] : [])] : [])], { signal, ...(quick && { tools: '' }) })
 
-module.exports = { runChat, runClaude, serverChat, useTool }
+module.exports = { walk, runChat, runClaude, serverChat, useTool }

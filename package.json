@@ -1,15 +1,15 @@
 {
   "name": "day-one",
   "displayName": "Day One: Developer Onboarding, Understand & Explain Any Codebase",
-  "description": "Codebase onboarding for new developers: a code tour from the entry point, explain code line by line, architecture diagrams, git history and first tasks. Use Claude, Copilot or your own model.",
-  "version": "0.2.0",
+  "description": "Codebase onboarding for new developers: an interactive picture walkthrough, a code tour from the entry point, explain code line by line, architecture diagrams, git history and first tasks. Use Claude, Copilot or your own model.",
+  "version": "0.4.0",
   "publisher": "yashwanthkumar02",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": { "type": "git", "url": "https://github.com/YashwanthKumar02/dayone.git" },
   "engines": { "vscode": "^1.95.0" },
   "categories": ["Education", "AI", "Visualization"],
-  "keywords": ["onboarding", "developer onboarding", "codebase", "codebase onboarding", "understand codebase", "explain code", "explain codebase", "code explainer", "code tour", "code walkthrough", "code understanding", "call flow", "architecture", "architecture diagram", "documentation", "git history", "ai", "claude", "copilot", "ollama"],
+  "keywords": ["onboarding", "developer onboarding", "codebase", "codebase onboarding", "understand codebase", "explain code", "explain codebase", "code explainer", "code tour", "code walkthrough", "interactive walkthrough", "code understanding", "call flow", "architecture", "architecture diagram", "documentation", "git history", "ai", "claude", "copilot", "ollama"],
   "main": "./extension.js",
   "activationEvents": ["workspaceContains:.dayone/questions/*.json"],
   "capabilities": {
@@ -27,8 +27,11 @@
       ]
     },
     "commands": [
+      { "command": "dayone.play", "title": "Play: See Why It Exists and How It Works", "category": "Day One" },
       { "command": "dayone.explain", "title": "Explain This Line or Selection", "category": "Day One" },
       { "command": "dayone.askTeam", "title": "Ask the Team About This Line", "category": "Day One" },
+      { "command": "dayone.map", "title": "Open the Map", "category": "Day One" },
+      { "command": "dayone.folder", "title": "Guide for One Folder", "category": "Day One" },
       { "command": "dayone.chooseAi", "title": "Choose the AI", "category": "Day One" },
       { "command": "dayone.build", "title": "Write the Project Guide", "category": "Day One" }
     ],
@@ -42,6 +45,10 @@
       }
     },
     "menus": {
+      "explorer/context": [
+        { "command": "dayone.folder", "group": "navigation@90", "when": "explorerResourceIsFolder && resourceScheme == file" },
+        { "command": "dayone.map", "group": "navigation@91", "when": "resourceScheme == file" }
+      ],
       "editor/context": [
         { "command": "dayone.explain", "group": "navigation@9", "when": "resourceScheme == file" },
         { "command": "dayone.askTeam", "group": "navigation@10", "when": "resourceScheme == file" }

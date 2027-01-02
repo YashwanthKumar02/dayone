@@ -23,3 +23,5 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .acts { display: flex; gap: 16px } .bar { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 22px }
 :focus-visible { outline: 1px solid var(--vscode-focusBorder, #0b5cad); outline-offset: 2px }
 @media print { body.report { padding: 0; max-width: none; font-size: 11.5px } * { print-color-adjust: exact } }
+select { font: inherit; max-width: 100%; padding: 4px 6px; background: var(--vscode-dropdown-background, #fff); color: var(--vscode-dropdown-foreground, inherit); border: 1px solid var(--vscode-dropdown-border, #d5dae0); border-radius: 3px }
+.go { cursor: pointer } .go:hover rect, .go:focus-visible rect { fill: #fff3b0; stroke: #1c2430; stroke-width: 2 } .go:focus-visible { outline: none }
