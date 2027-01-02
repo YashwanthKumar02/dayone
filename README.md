@@ -127,4 +127,6 @@ Press F5 in VS Code to try changes. `npm test` runs the tests. To build the inst
 
     npx @vscode/vsce@3 package --no-dependencies
 
+Branch from `develop` and open pull requests into it. The tests must pass on Linux and Windows before merging. Releases go from `develop` to a `release-x.x.x` branch, then to `main`, where they are tagged.
+
 Day One is not made or endorsed by Anthropic, GitHub or Microsoft.
